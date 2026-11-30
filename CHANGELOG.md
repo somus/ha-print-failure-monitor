@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.1.0...v1.2.0) (2026-11-30)
+
+
+### Features
+
+* on-device model learns each printer ([#11](https://github.com/somus/ha-print-failure-monitor/issues/11)) ([fd33f63](https://github.com/somus/ha-print-failure-monitor/commit/fd33f635666c2912ad00408277b2eea0c0f109e7))
+
 ## [1.1.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.0.1...v1.1.0) (2026-11-30)
 
 
