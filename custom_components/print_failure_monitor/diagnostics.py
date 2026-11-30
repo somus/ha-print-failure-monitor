@@ -25,6 +25,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: PrintFa
         "questions": coordinator.questions,
         "snapshot": snapshot,
         "saved_state": coordinator.saved_state(),
+        "on_device_model": coordinator.learner_stats(),
         "history": {
             "records": len(history.records),
             "labels": label_stats(history.records, history.labels),

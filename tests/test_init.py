@@ -20,6 +20,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 from pytest_homeassistant_custom_component.components.diagnostics import get_diagnostics_for_config_entry
 
+from custom_components.print_failure_monitor import local_model
 from custom_components.print_failure_monitor.api import AuthError
 from custom_components.print_failure_monitor.const import ACTION_PREFIX, CONF_AUTO_PAUSE, CONF_ENABLED
 from custom_components.print_failure_monitor.history import FrameHistory
@@ -1058,12 +1059,15 @@ async def test_local_trigger_checks_early(hass, make_entry, ask, freezer, spaghe
     """A high on-device score on a visible plate runs a check before the next scheduled one."""
     scores = {"plate_visible": visible, "spaghetti": spaghetti, "detached": 0.1, "nozzle_blob": 0.1, "warping": 0.9}
     with patch.object(LocalModel, "score", return_value=scores):
-        await _setup(hass, make_entry, local_trigger=True)
+        _, coordinator = await _setup(hass, make_entry, local_trigger=True)
         assert ask.call_count == 1  # the first check during setup
         freezer.tick(timedelta(seconds=25))  # past the minimum gap, before the 30 s schedule
         async_fire_time_changed(hass)
         await hass.async_block_till_done(wait_background_tasks=True)
     assert ask.call_count == checks
+    # an early check's frame is learned from but not counted as a fair sample of the printer
+    assert coordinator.learner_stats()["frames"] == checks
+    assert coordinator.learner_stats()["scheduled"] == 1
 
 
 async def test_local_trigger_off_by_default(hass, make_entry, ask, freezer):
@@ -1073,3 +1077,23 @@ async def test_local_trigger_off_by_default(hass, make_entry, ask, freezer):
         async_fire_time_changed(hass)
         await hass.async_block_till_done(wait_background_tasks=True)
     score.assert_not_called()
+
+
+async def test_on_device_model_learns_from_checks(hass, hass_client, make_entry, ask, config_dir, monkeypatch):
+    """Checked frames during a print are kept for the on-device model; a new crop starts over."""
+    monkeypatch.setattr(local_model, "MIN_FRAMES", 2)
+    entry, coordinator = await _setup(hass, make_entry, local_trigger=True)
+    await _checks(hass, coordinator, 2)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert coordinator.learner_stats()["frames"] == 3  # with the check during setup
+
+    hass.states.async_set(STATUS, "finish")
+    await _checks(hass, coordinator, 1)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    learned = config_dir / ".storage" / f"print_failure_monitor.{entry.entry_id}.learned.npz"
+    assert learned.exists()
+    diagnostics = await get_diagnostics_for_config_entry(hass, hass_client, entry)
+    assert diagnostics["on_device_model"]["frames"] == 3
+
+    await coordinator.async_set_option("crop", [0.1, 0.1, 0.9, 0.9])
+    assert coordinator.learner_stats()["frames"] == 0

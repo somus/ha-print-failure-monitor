@@ -60,5 +60,12 @@ root folder with this layout:
    .venv/bin/python -I parity.py <root> runs/convnext_atto.d2_in1k
    ```
 
+5. Add the anchor set, the training frames (half of them failures) that every on-device refit mixes in:
+
+   ```sh
+   .venv/bin/python anchors.py <root> runs/convnext_atto.d2_in1k \
+     ../custom_components/print_failure_monitor/model/convnext_atto.npz
+   ```
+
 The decision model's answers vary slightly between runs, so a retrained model won't match the shipped
 weights bit for bit.

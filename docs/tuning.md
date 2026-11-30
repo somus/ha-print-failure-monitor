@@ -52,6 +52,26 @@ It costs some CPU and a few extra checks:
   An early check is never less than 20 seconds after the previous one.
 - It doesn't run while snoozed, paused, in the start routine, or once a failure has been alerted.
 
+### It learns your printer
+
+Every decision-model check is a frame from your camera with the decision model's answers, so the
+on-device model keeps learning from them. After each print it refits its last layer on your printer's
+frames. That takes 0.2 seconds on an Apple M1 with a full set of frames (an estimated few seconds
+on a Raspberry Pi 4), and everything stays on the Home Assistant machine.
+
+- It keeps up to 3,000 frames (about 2 MB) in `.storage`, and only frames where the plate is visible.
+- Changing the camera or the plate area starts over, since frames from another view don't carry over.
+- Every refit also includes a fixed set of failures from other printers, so a printer that rarely
+  fails can't teach it that everything looks clean.
+- A refit is checked on frames it wasn't trained on: no question may fire on fewer failures, and the
+  model may not fire on more of your healthy frames, than the shipped model. If it fails, smaller
+  steps from the shipped model toward it are tried, and if none pass the current model stays.
+- Diagnostics show how many frames it has, how many are held out to judge refits, and how many the
+  current fit used.
+
+On a Bambu printer it never saw in training, learning halved early checks on healthy frames (5.9%
+to 3.0%) while still firing on 93% of failures from other cameras.
+
 The model is ConvNeXt-Atto (3.6 million parameters) trained to imitate the decision model's answers
 on about 16,000 frames from public print-failure datasets. See the
 [model card](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/model.md) for the data
