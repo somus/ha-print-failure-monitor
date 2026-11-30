@@ -8,6 +8,11 @@ Each check sends a camera frame to an image-capable decision model and asks four
 is the plate visible, is there spaghetti, has the part detached, and is there a blob on the nozzle.
 It alerts only when several recent frames agree, so one wrong answer won't interrupt a print.
 
+Optionally, a small model on the Home Assistant machine scores the camera every 10 seconds and asks
+for a check early when a frame looks wrong. It learns your printer from the decision model's
+answers after each print, stays on your machine, and never raises an alert itself. See
+[Early checks](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/tuning.md#early-checks).
+
 Any printer with a camera entity and a print status entity in Home Assistant works. The
 [printer guide](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/printers.md) lists the entities for Bambu Lab, Klipper (Moonraker),
 OctoPrint, PrusaLink, Creality and Elegoo.
@@ -53,6 +58,7 @@ Turn it on once you trust it on your printer.
 | [Entities and panel](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/panel.md) | The entities each printer gets, the Print failures panel, labels, frame history |
 | [Automations](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/automations.md) | The failure event, the `check` and `snooze` actions, example automations |
 | [Tuning](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/tuning.md) | All options, choosing a model, customizing the questions |
+| [On-device model](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/model.md) | The early-check model: training data, evaluation, how it learns each printer |
 | [Providers and cost](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/providers.md) | Supported providers, what a check costs, what gets sent |
 | [Troubleshooting](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/troubleshooting.md) | Common problems, diagnostics, debug logging |
 

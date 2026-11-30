@@ -137,7 +137,7 @@
               "later_interval": "How often to check for the rest of the print.",
               "compare_layers": "Needs a layer sensor (Reconfigure). Each check also sends a frame from this many layers earlier, to catch a part that stopped growing. Enough layers for visible growth: 20 is about 4 mm at 0.2 mm layers. 0 turns it off.",
               "daily_limit": "Stops automatic checks for the rest of the day once this many model calls were made, with one notification. Check now still works. 0 means no limit.",
-              "local_trigger": "Scores a frame on this machine every 10 seconds during a print and runs a check right away when it looks like a failure, instead of waiting for the next scheduled one. Only the decision model's answers raise alerts. Adds some CPU use and a few extra checks."
+              "local_trigger": "Scores a frame on this machine every 10 seconds during a print and runs a check right away when it looks like a failure, instead of waiting for the next scheduled one. Only the decision model's answers raise alerts. It learns this printer from the decision model's answers after each print, keeping up to about 2 MB of frame data in Home Assistant's storage. Adds some CPU use and a few extra checks."
             }
           },
           "history": {

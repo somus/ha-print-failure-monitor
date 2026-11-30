@@ -23,11 +23,32 @@ control; see the [printer guide](printers.md#bambu-lab).
 An Elegoo print ends, or its alert clears, during a filament load. Add `preheating`, `leveling`,
 `homing` and `auto_feeding` to the paused states; see the [printer guide](printers.md#elegoo).
 
+Home Assistant is slow or busy during prints with [Early checks](tuning.md#early-checks) on. Check
+`score_ms` in the diagnostics: scoring runs every 10 seconds, so several hundred milliseconds or
+more keeps a slow machine busy. Turn Early checks off; the scheduled checks still catch failures.
+
 ## Diagnostics
 
 To report a problem, download the diagnostics from the printer's menu under Settings > Devices &
 services. They include the settings, the current state and recent checks, without the API key or
 any images.
+
+With [Early checks](tuning.md#early-checks) on, `on_device_model` shows what the on-device model has
+learned on this printer:
+
+| Field | Meaning |
+|---|---|
+| `frames` | Checked frames kept to learn from (up to 3,000) |
+| `failures` | How many of those the decision model called a failure |
+| `scheduled` | Frames from scheduled checks, as opposed to early checks or Check now |
+| `held_out` | Clean frames from scheduled checks kept out of training to judge each refit |
+| `fitted_on` | Frames the current fit used; 0 means it still uses the shipped model |
+| `step` | How far the current fit moved from the shipped model (1 is all the way) |
+| `score_ms` | Median time to score one frame on this machine, over the last 50 |
+| `refit_ms` | How long the last refit after a print took |
+
+`fitted_on` stays 0 until there are 100 frames, and also when every refit failed the
+[safety checks](tuning.md#it-learns-your-printer).
 
 ## Debug logging
 
