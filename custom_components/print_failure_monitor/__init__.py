@@ -58,6 +58,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: PrintFailureConfigEntry)
     entry.runtime_data = coordinator
     entry.async_on_unload(async_listen_for_actions(hass, coordinator))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    await coordinator.async_start_local_trigger()
     entry.async_create_background_task(hass, coordinator.async_refresh(), f"{DOMAIN} first check")
     return True
 

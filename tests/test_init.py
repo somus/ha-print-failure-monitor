@@ -13,12 +13,17 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
 from PIL import Image as PILImage
-from pytest_homeassistant_custom_component.common import async_capture_events, async_mock_service
+from pytest_homeassistant_custom_component.common import (
+    async_capture_events,
+    async_fire_time_changed,
+    async_mock_service,
+)
 from pytest_homeassistant_custom_component.components.diagnostics import get_diagnostics_for_config_entry
 
 from custom_components.print_failure_monitor.api import AuthError
 from custom_components.print_failure_monitor.const import ACTION_PREFIX, CONF_AUTO_PAUSE, CONF_ENABLED
 from custom_components.print_failure_monitor.history import FrameHistory
+from custom_components.print_failure_monitor.local_model import LocalModel
 
 COORDINATOR = "custom_components.print_failure_monitor.coordinator"
 FAILED = {"plate_visible": 0.9, "spaghetti": 0.92, "detached": 0.2, "nozzle_blob": 0.1}
@@ -1039,3 +1044,32 @@ async def test_print_report_without_saved_frames(hass, make_entry, ask, notifica
     [report] = [n.data for n in notifications if n.data.get("title") == "Print watched"]
     assert "checked 2 times: 1 looked fine, 1 skipped and 0 showed a failure" in report["message"]
     assert "image" not in report["data"]
+
+
+def test_local_model_scores_a_frame(jpeg):
+    model = LocalModel()
+    scores = model.score(jpeg, crop=[0.1, 0.1, 0.9, 0.9])
+    assert set(scores) == {"plate_visible", "spaghetti", "detached", "nozzle_blob", "warping"}
+    assert all(0 <= p <= 1 for p in scores.values())
+
+
+@pytest.mark.parametrize(("spaghetti", "visible", "checks"), [(0.6, 0.9, 2), (0.2, 0.9, 1), (0.6, 0.3, 1)])
+async def test_local_trigger_checks_early(hass, make_entry, ask, freezer, spaghetti, visible, checks):
+    """A high on-device score on a visible plate runs a check before the next scheduled one."""
+    scores = {"plate_visible": visible, "spaghetti": spaghetti, "detached": 0.1, "nozzle_blob": 0.1, "warping": 0.9}
+    with patch.object(LocalModel, "score", return_value=scores):
+        await _setup(hass, make_entry, local_trigger=True)
+        assert ask.call_count == 1  # the first check during setup
+        freezer.tick(timedelta(seconds=25))  # past the minimum gap, before the 30 s schedule
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    assert ask.call_count == checks
+
+
+async def test_local_trigger_off_by_default(hass, make_entry, ask, freezer):
+    with patch.object(LocalModel, "score") as score:
+        await _setup(hass, make_entry)
+        freezer.tick(timedelta(seconds=25))
+        async_fire_time_changed(hass)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    score.assert_not_called()

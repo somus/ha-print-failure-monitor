@@ -19,6 +19,7 @@ These are under the integration's Configure button.
 | | No threshold | 0.3 | An answer below this counts as no |
 | | Compare frames this many layers apart | 20 | Needs a [layer sensor](setup.md#layer-sensor). 0 turns comparison off |
 | | Daily check limit | 0 | Model calls per day before automatic checks stop. 0 means no limit |
+| | Early checks from the on-device model | off | See [Early checks](#early-checks) |
 | Frame history | Save frames | all | All frames, only frames that didn't look fine, or none |
 | | Keep for | 7 days | Older frames and results are deleted hourly |
 | | Storage limit | 1024 MB | Oldest images are deleted first above this |
@@ -31,6 +32,30 @@ These are under the integration's Configure button.
 
 Before you change thresholds or questions, label some frames and try the change with
 [Test settings](panel.md#labels-and-test-settings).
+
+## Early checks
+
+With Early checks from the on-device model on, the integration scores a camera frame on the Home
+Assistant machine every 10 seconds during a print. When the frame looks like spaghetti, a detached
+part or a nozzle blob, it runs a check right away instead of waiting for the next scheduled one, so
+a failure can be caught up to a minute sooner in the later phase of a print.
+
+The on-device model never raises an alert. It only decides when to ask the decision model, and
+alerts still need several of the decision model's answers to agree. A failure it misses is still
+caught by the scheduled checks.
+
+It costs some CPU and a few extra checks:
+
+- Scoring one frame takes about 70 ms on an Apple M1 and an estimated half to one second on a
+  Raspberry Pi 4. It runs only while printing.
+- On printers it never saw in training, it asked for an early check on about 7% of healthy frames.
+  An early check is never less than 20 seconds after the previous one.
+- It doesn't run while snoozed, paused, in the start routine, or once a failure has been alerted.
+
+The model is ConvNeXt-Atto (3.6 million parameters) trained to imitate the decision model's answers
+on about 16,000 frames from public print-failure datasets. See the
+[model card](https://github.com/somus/ha-print-failure-monitor/blob/main/docs/model.md) for the data
+and how it was evaluated.
 
 ## Choosing a model
 
