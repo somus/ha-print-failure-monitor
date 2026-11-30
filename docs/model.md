@@ -42,6 +42,32 @@ As a trigger at 0.4, it fired on about 7% of healthy frames and 73% of failure f
 printers. It's weakest on small failures in a low, wide view, which is why it only ever starts a
 check early and never decides a failure.
 
+## Learning on each printer
+
+The backbone never changes on the Home Assistant machine. After each print, the three trigger outputs
+(spaghetti, detached, nozzle_blob) are refit by logistic regression on that printer's checked frames,
+with the decision model's answers as targets. Each refit starts from the shipped outputs, never from
+the last refit. What keeps it safe:
+
+- An anchor set of 800 training frames, half of them failures, is mixed into every refit with as much
+  weight as all local frames together.
+- The refit is pulled toward the shipped outputs.
+- Some frames are never trained on and only judge a refit: every 4th anchor failure (100 frames), and
+  every 5th clean frame from a scheduled check on that printer. Checks the on-device model asked for,
+  or Check now, are trained on but never held out, since they aren't a fair sample of the printer.
+- A refit is kept only if, compared with the shipped outputs, each question fires on at least as many
+  held-out anchor failures and local failures, and the three together fire on no more held-out clean
+  frames.
+- A refit that fails that check is tried again 75%, 50% and 25% of the way from the shipped outputs,
+  and the largest step that passes is kept.
+
+Without the anchor set, learning from 87 clean prints on one Bambu printer dropped the share of other
+cameras' failures it fired on from 93% to 32%. With it, that stayed at 93%, and false triggers on that
+printer went from 5.9% to 3.0%, with all 72 refits kept (3 of them at a partial step). On FT3D the full
+refits fired on 3 of 14 held-out clean frames that the shipped outputs didn't; a quarter step passed
+and caught 52 of 67 failures instead of 50. The replay is in prints' recorded order, scoring each print
+before learning from it.
+
 ## License
 
 The weights are released under the repository's MIT license. They were trained on the datasets above,
