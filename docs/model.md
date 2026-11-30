@@ -68,6 +68,22 @@ refits fired on 3 of 14 held-out clean frames that the shipped outputs didn't; a
 and caught 52 of 67 failures instead of 50. The replay is in prints' recorded order, scoring each print
 before learning from it.
 
+## Possible improvements
+
+From a review of continual-learning research and similar products, to try once there are diagnostics
+from real printers, each checked with the same held-out-printer replay:
+
+- Calibrate or harden the decision model's answers before training on them. Its "no" answers sit
+  around 0.1 to 0.2, and the refit learns to score clean frames near that level instead of near 0.
+- Leave the bias out of the pull toward the shipped outputs, so a printer's lower failure rate can
+  move it freely.
+- Average the local loss per class (failure and clean) with a cap on the failure weight, instead of
+  per frame, where a few failures among thousands of clean frames barely count.
+- Build the anchor set stratified by failure type and source printer.
+- Keep scoring the shipped outputs alongside the learned ones, and start over when a camera's view
+  changes without its settings changing (moved or obscured camera).
+- Compare against a closed-form head (shared-covariance LDA) as a baseline.
+
 ## License
 
 The weights are released under the repository's MIT license. They were trained on the datasets above,

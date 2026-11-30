@@ -7,6 +7,8 @@ import contextlib
 import json
 import logging
 import os
+import statistics
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -21,6 +23,7 @@ from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
+from homeassistant.util.hass_dict import HassKey
 
 from .alerts import (
     async_clear_failure_notification,
@@ -79,7 +82,7 @@ from .const import (
     EVENT_FAILURE,
 )
 from .history import FrameHistory
-from .local_model import Learner, LocalModel
+from .local_model import LEARNED, Learner, LocalModel
 from .questions import COMPARE, VISIBLE, build_questions, failure_ids, judge
 
 if TYPE_CHECKING:
@@ -139,6 +142,27 @@ LOCAL_QUESTIONS = ("spaghetti", "detached", "nozzle_blob")  # warping labels wer
 
 def _state_store(hass: HomeAssistant, entry_id: str) -> Store:
     return Store(hass, STATE_VERSION, f"{DOMAIN}.{entry_id}")
+
+
+# One on-device model for every printer: it never changes after loading, and each printer keeps its own output layer.
+LOCAL_MODEL: HassKey[asyncio.Future[LocalModel]] = HassKey(f"{DOMAIN}_local_model")
+
+
+async def _local_model(hass: HomeAssistant) -> LocalModel:
+    if LOCAL_MODEL not in hass.data:
+        hass.data[LOCAL_MODEL] = hass.async_add_executor_job(LocalModel)
+    try:
+        return await hass.data[LOCAL_MODEL]
+    except Exception:
+        hass.data.pop(LOCAL_MODEL, None)  # let the next printer try again
+        raise
+
+
+def _timed(fn, *args):
+    """Run a blocking call and also return how long it took in milliseconds; for diagnostics."""
+    start = time.perf_counter()
+    result = fn(*args)
+    return result, round((time.perf_counter() - start) * 1000)
 
 
 def _learned_path(hass: HomeAssistant, entry_id: str) -> Path:
@@ -222,6 +246,8 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         self._learner: Learner | None = None  # this printer's frames for the on-device model, if it's on
         self._learn_lock = asyncio.Lock()
         self._early = False  # set while the on-device model's early check runs
+        self._score_ms: deque[int] = deque(maxlen=50)  # recent on-device scoring times, for diagnostics
+        self._refit_ms: int | None = None
 
     @staticmethod
     def option_of(entry: ConfigEntry, key: str):
@@ -377,29 +403,45 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         """Load the on-device model and score frames between checks, if the option is on."""
         if not self.option(CONF_LOCAL_TRIGGER):
             return
-        self._local = await self.hass.async_add_executor_job(LocalModel)
-        self._learner = Learner(self._local, _learned_path(self.hass, self.config_entry.entry_id), self._view())
+        self._local = await _local_model(self.hass)
+        self._learner = Learner(self._local, _learned_path(self.hass, self.config_entry.entry_id), self._source())
         await self.hass.async_add_executor_job(self._learner.load)
         self.config_entry.async_on_unload(async_track_time_interval(self.hass, self._local_tick, LOCAL_INTERVAL))
 
     def learner_stats(self) -> dict | None:
-        """Frames kept for the on-device model and how many its current fit used; None when it's off."""
-        return self._learner.stats() if self._learner else None
+        """The on-device model's learned frames and timings on this machine; None when it's off."""
+        if not self._learner:
+            return None
+        return {
+            **self._learner.stats(),
+            "score_ms": statistics.median(self._score_ms) if self._score_ms else None,
+            "refit_ms": self._refit_ms,
+        }
 
-    def _view(self) -> str:
-        """What the camera sees; frames learned from one view don't carry over to another."""
-        return json.dumps([self.config_entry.data[CONF_CAMERA], self.option(CONF_CROP)])
+    def _source(self) -> str:
+        """Where learned frames and answers come from. They don't carry over to another camera view, nor to
+        another decision model or wording of the learned questions, which would answer differently.
+        """
+        return json.dumps(
+            [
+                self.config_entry.data[CONF_CAMERA],
+                self.option(CONF_CROP),
+                self.config_entry.data[CONF_PROVIDER],
+                self.model,
+                {q: self.questions.get(q) for q in LEARNED},
+            ]
+        )
 
     async def _learn(self, frame: bytes, answers: dict[str, float], scheduled: bool) -> None:
         """Keep a checked frame and the decision model's answers for the on-device model to learn from."""
-        learner, view = self._learner, self._learner.view
+        learner, source = self._learner, self._learner.source
         try:
             feats = await self.hass.async_add_executor_job(learner.model.embed, frame)
         except Exception as err:  # noqa: BLE001  learning is best effort
             _LOGGER.debug("On-device model couldn't read the frame: %s", err)
             return
         async with self._learn_lock:
-            if learner.view == view:  # not cropped differently meanwhile
+            if learner.source == source:  # not cropped differently meanwhile
                 learner.add(feats, answers, scheduled)
 
     async def _learn_from_print(self) -> None:
@@ -407,8 +449,12 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         learner = self._learner
         async with self._learn_lock:
             try:
-                if await self.hass.async_add_executor_job(learner.fit):
+                new_frames = learner.added
+                refit, ms = await self.hass.async_add_executor_job(_timed, learner.fit)
+                if refit:
                     _LOGGER.debug("On-device model refit on %s frames", learner.fitted_on)
+                if new_frames and not learner.added:  # a refit ran, kept or not (fit skips with too few frames)
+                    self._refit_ms = ms
                 await self.hass.async_add_executor_job(learner.save)
             except Exception as err:  # noqa: BLE001  the shipped or last good fit stays in use
                 _LOGGER.warning("On-device model learning failed: %s", err)
@@ -435,7 +481,10 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         self._local_busy = True
         try:
             image = await async_get_image(self.hass, self.config_entry.data[CONF_CAMERA])
-            scores = await self.hass.async_add_executor_job(self._local.score, image.content, self.option(CONF_CROP))
+            scores, ms = await self.hass.async_add_executor_job(
+                _timed, self._local.score, image.content, self.option(CONF_CROP), self._learner.out
+            )
+            self._score_ms.append(ms)
         except Exception as err:  # noqa: BLE001  the scheduled checks carry on regardless
             _LOGGER.debug("On-device scoring failed: %s", err)
             return
@@ -782,7 +831,7 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         if key == CONF_CROP:
             self._earlier = []  # frames cropped differently can't be compared
             if self._learner:  # nor learned from: start over from the shipped model
-                self._learner.start_over(self._view())
+                self._learner.start_over(self._source())
         if key == CONF_ENABLED and not value:
             self._end_print()
             self.async_set_updated_data(self._snapshot(RESULT_IDLE))

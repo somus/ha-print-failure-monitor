@@ -118,9 +118,9 @@ class LocalModel:
             self.anchor_t = data["anchor_t"].astype(np.float32)
         self.anchor_held = np.zeros(len(self.anchor_t), bool)
         self.anchor_held[np.flatnonzero(_failing(self.questions, self.anchor_t))[::ANCHOR_HELD_EVERY]] = True
-        # The output layer with temperatures folded in; rows for LEARNED questions are replaced after learning.
+        # The output layer with temperatures folded in. Never changed: each printer's Learner keeps its own copy
+        # with the LEARNED rows refit, so one LocalModel can serve every printer.
         self.shipped = (self.w["single.weight"] / temps[:, None], self.w["single.bias"] / temps)
-        self.out_w, self.out_b = self.shipped[0].copy(), self.shipped[1].copy()
 
     def features(self, x: np.ndarray) -> np.ndarray:
         w = self.w
@@ -151,29 +151,34 @@ class LocalModel:
 
     def probs(self, feats: np.ndarray, out: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray:
         """Probabilities for features of shape (..., features), one column per question."""
-        w, b = out or (self.out_w, self.out_b)
+        w, b = out or self.shipped
         return _sigmoid(feats @ w.T + b)
 
-    def score(self, image: bytes, crop: list[float] | None = None) -> dict[str, float]:
-        """Probability per question for one camera frame. Blocking; run in an executor."""
-        probs = self.probs(self.embed(image, crop))
+    def score(
+        self, image: bytes, crop: list[float] | None = None, out: tuple[np.ndarray, np.ndarray] | None = None
+    ) -> dict[str, float]:
+        """Probability per question for one camera frame, with a printer's output layer or the shipped one.
+
+        Blocking; run in an executor.
+        """
+        probs = self.probs(self.embed(image, crop), out)
         return {q: float(p) for q, p in zip(self.questions, probs, strict=True)}
 
 
 class Learner:
     """This printer's labelled frames, and the output layer refit on them.
 
-    Blocking file and numpy work; run in an executor. Frames are only comparable for one camera view, so a
-    different view (camera or crop) starts over.
+    Blocking file and numpy work; run in an executor. Frames and answers only carry over while their source
+    stays the same (the camera view and the decision model that answered), so a new source starts over.
     """
 
-    def __init__(self, model: LocalModel, path: Path, view: str) -> None:
+    def __init__(self, model: LocalModel, path: Path, source: str) -> None:
         self.model, self.path = model, path
-        self.start_over(view)
+        self.start_over(source)
 
-    def start_over(self, view: str) -> None:
-        """Forget every frame and go back to the shipped output layer, for a new camera view."""
-        self.view = view
+    def start_over(self, source: str) -> None:
+        """Forget every frame and go back to the shipped output layer."""
+        self.source = source
         self.x = np.zeros((0, self.model.anchor_x.shape[1]), np.float32)
         self.t = np.zeros((0, len(self.model.questions)), np.float32)
         self.scheduled = np.zeros(0, bool)  # from a scheduled check, not one asked for early or by hand
@@ -182,18 +187,18 @@ class Learner:
         self.fitted_on = 0  # frames the current output layer was fitted on; 0 means the shipped one
         self.step = 0.0  # how far from the shipped outputs toward that fit the current ones are
         self.added = 0  # frames added since the last fit
-        self.model.out_w, self.model.out_b = self.model.shipped[0].copy(), self.model.shipped[1].copy()
+        self.out = (self.model.shipped[0].copy(), self.model.shipped[1].copy())  # this printer's output layer
 
     def load(self) -> None:
         try:
             with np.load(self.path) as data:
-                if str(data["view"]) != self.view or str(data["model"]) != self.model.version:
+                if str(data["source"]) != self.source or str(data["model"]) != self.model.version:
                     return
                 self.x, self.t = data["x"].astype(np.float32), data["t"]
                 self.scheduled, self.held, self.count = data["scheduled"], data["held"], int(data["count"])
                 self.fitted_on, self.step = int(data["fitted_on"]), float(data["step"])
                 if self.fitted_on:
-                    self.model.out_w, self.model.out_b = data["out_w"], data["out_b"]
+                    self.out = (data["out_w"], data["out_b"])
         except OSError, KeyError, ValueError:  # missing or unreadable: start over
             return
 
@@ -202,7 +207,7 @@ class Learner:
         tmp = self.path.with_suffix(".tmp.npz")
         np.savez(
             tmp,
-            view=self.view,
+            source=self.source,
             model=self.model.version,
             x=self.x.astype(np.float16),
             t=self.t,
@@ -211,8 +216,8 @@ class Learner:
             count=self.count,
             fitted_on=self.fitted_on,
             step=self.step,
-            out_w=self.model.out_w,
-            out_b=self.model.out_b,
+            out_w=self.out[0],
+            out_b=self.out[1],
         )
         os.replace(tmp, self.path)
 
@@ -251,7 +256,7 @@ class Learner:
         for step in STEPS:
             out = tuple(s + step * (r - s) for s, r in zip(model.shipped, refit, strict=True))
             if self._better_than_shipped(out):
-                model.out_w, model.out_b = out
+                self.out = out
                 self.fitted_on, self.step = len(self.x), step
                 return True
         return False
