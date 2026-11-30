@@ -16,9 +16,7 @@ def model():
 
 @pytest.fixture
 def learner(model, tmp_path):
-    learner = Learner(model, tmp_path / "learned.npz", "camera.p1s")  # also resets the shared model's output
-    yield learner
-    learner.start_over("camera.p1s")
+    return Learner(model, tmp_path / "learned.npz", "camera.p1s")
 
 
 def _anchor(model, failing):
@@ -46,7 +44,8 @@ def test_learns_after_enough_frames(model, learner):
     _add_clean(model, learner, 1)
     assert learner.fit()
     assert learner.fitted_on == local_model.MIN_FRAMES
-    assert _fires_on_failures(model) >= _fires_on_failures(model, model.shipped)
+    assert not np.array_equal(learner.out[0], model.shipped[0])
+    assert _fires_on_failures(model, learner.out) >= _fires_on_failures(model, model.shipped)
     assert not learner.fit()  # nothing new since
 
 
@@ -75,7 +74,7 @@ def test_refits_that_would_do_worse_are_thrown_away(model, learner, monkeypatch,
     _add_clean(model, learner, local_model.MIN_FRAMES)
     _refit_to(monkeypatch, model, change)
     assert not learner.fit()
-    np.testing.assert_array_equal(model.out_w, model.shipped[0])
+    np.testing.assert_array_equal(learner.out[0], model.shipped[0])
 
 
 def test_keeps_the_largest_step_toward_a_refit_that_passes(model, learner, monkeypatch):
@@ -91,8 +90,8 @@ def test_keeps_the_largest_step_toward_a_refit_that_passes(model, learner, monke
     assert learner.fit()
     assert learner.stats()["step"] == 0.5
     k = model.questions.index("spaghetti")
-    np.testing.assert_allclose(model.out_w[k], model.shipped[0][k] + 0.5, atol=1e-6)
-    np.testing.assert_array_equal(model.out_w[0], model.shipped[0][0])  # plate_visible is never learned
+    np.testing.assert_allclose(learner.out[0][k], model.shipped[0][k] + 0.5, atol=1e-6)
+    np.testing.assert_array_equal(learner.out[0][0], model.shipped[0][0])  # plate_visible is never learned
 
 
 def test_holds_out_some_clean_frames_from_scheduled_checks(model, learner):
@@ -112,25 +111,25 @@ def test_anchor_set_outweighs_failures_called_clean(model, learner):
     for frame in x[: local_model.MIN_FRAMES]:
         learner.add(frame, CLEAN, scheduled=True)
     learner.fit()
-    assert _fires_on_failures(model) >= _fires_on_failures(model, model.shipped)
+    assert _fires_on_failures(model, learner.out) >= _fires_on_failures(model, model.shipped)
 
 
-def test_learned_frames_reload_only_for_the_same_view_and_model(model, learner, tmp_path):
+def test_learned_frames_reload_only_for_the_same_source_and_model(model, learner, tmp_path):
     _add_clean(model, learner, local_model.MIN_FRAMES)
     assert learner.fit()
     learner.save()
-    learned_w = model.out_w.copy()
+    learned_w = learner.out[0].copy()
 
     again = Learner(model, learner.path, "camera.p1s")
     again.load()
     assert again.stats() == learner.stats()
     assert again.stats()["fitted_on"] == local_model.MIN_FRAMES
-    np.testing.assert_array_equal(model.out_w, learned_w)
+    np.testing.assert_array_equal(again.out[0], learned_w)
 
-    other_view = Learner(model, learner.path, "camera.other")
-    other_view.load()
-    assert other_view.stats()["frames"] == 0
-    np.testing.assert_array_equal(model.out_w, model.shipped[0])
+    other_source = Learner(model, learner.path, "camera.other")
+    other_source.load()
+    assert other_source.stats()["frames"] == 0
+    np.testing.assert_array_equal(other_source.out[0], model.shipped[0])
 
     model.version, version = "new-release", model.version
     try:

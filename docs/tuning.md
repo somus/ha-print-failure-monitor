@@ -60,14 +60,18 @@ frames. That takes 0.2 seconds on an Apple M1 with a full set of frames (an esti
 on a Raspberry Pi 4), and everything stays on the Home Assistant machine.
 
 - It keeps up to 3,000 frames (about 2 MB) in `.storage`, and only frames where the plate is visible.
-- Changing the camera or the plate area starts over, since frames from another view don't carry over.
+- Changing the camera, the plate area, the decision model or the wording of spaghetti, detached or
+  nozzle blob starts over, since frames from another view, or answers from another model or question,
+  don't carry over.
 - Every refit also includes a fixed set of failures from other printers, so a printer that rarely
   fails can't teach it that everything looks clean.
 - A refit is checked on frames it wasn't trained on: no question may fire on fewer failures, and the
   model may not fire on more of your healthy frames, than the shipped model. If it fails, smaller
   steps from the shipped model toward it are tried, and if none pass the current model stays.
-- Diagnostics show how many frames it has, how many are held out to judge refits, and how many the
-  current fit used.
+- Diagnostics show how many frames it has, how many are held out to judge refits, how many the
+  current fit used, and how long scoring a frame (`score_ms`, median of the last 50) and the last
+  refit (`refit_ms`) took on your machine.
+- With several printers, the model is loaded once and each printer keeps its own learned last layer.
 
 On a Bambu printer it never saw in training, learning halved early checks on healthy frames (5.9%
 to 3.0%) while still firing on 93% of failures from other cameras.

@@ -1069,6 +1069,7 @@ async def test_local_trigger_checks_early(hass, make_entry, ask, freezer, spaghe
     # an early check's frame is learned from but not counted as a fair sample of the printer
     assert coordinator.learner_stats()["frames"] == checks
     assert coordinator.learner_stats()["scheduled"] == 1
+    assert coordinator.learner_stats()["score_ms"] is not None
 
 
 async def test_local_trigger_off_by_default(hass, make_entry, ask, freezer):
@@ -1095,6 +1096,33 @@ async def test_on_device_model_learns_from_checks(hass, hass_client, make_entry,
     assert learned.exists()
     diagnostics = await get_diagnostics_for_config_entry(hass, hass_client, entry)
     assert diagnostics["on_device_model"]["frames"] == 3
+    assert diagnostics["on_device_model"]["refit_ms"] is not None  # how long a refit takes on this machine
 
     await coordinator.async_set_option("crop", [0.1, 0.1, 0.9, 0.9])
     assert coordinator.learner_stats()["frames"] == 0
+
+
+async def test_learned_frames_start_over_with_another_decision_model(hass, make_entry, ask):
+    """Another decision model answers differently, so what was learned from the old one is dropped."""
+    entry, coordinator = await _setup(hass, make_entry, local_trigger=True)
+    await _checks(hass, coordinator, 2)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    await hass.config_entries.async_reload(entry.entry_id)  # saves the frames from the running print
+    assert entry.runtime_data.learner_stats()["frames"] == 3
+
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "model": "another/model"})
+    await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.runtime_data.learner_stats()["frames"] == 0
+
+
+async def test_printers_share_one_on_device_model(hass, make_entry, ask):
+    """The backbone is loaded once; each printer learns its own output layer."""
+    first, _ = await _setup(hass, make_entry, local_trigger=True)
+    second = make_entry({"local_trigger": True}, {"camera": "camera.second"})
+    second.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(second.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    a, b = first.runtime_data, second.runtime_data
+    assert a._local is b._local
+    assert a._learner is not b._learner
+    assert a._learner.out[0] is not b._learner.out[0]
