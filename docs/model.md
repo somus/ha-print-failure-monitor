@@ -2,7 +2,7 @@
 
 `custom_components/print_failure_monitor/model/convnext_atto.npz` holds the weights used by
 [Early checks](tuning.md#early-checks). It runs in plain numpy (`local_model.py`), so it needs no
-extra packages.
+extra packages. The scripts that produced it are in [training/](../training/README.md).
 
 ## What it is
 
@@ -41,3 +41,8 @@ Creality K1 SE (3d-cli), and one contributor's Bambu printer. Agreement with the
 As a trigger at 0.4, it fired on about 7% of healthy frames and 73% of failure frames on the held-out
 printers. It's weakest on small failures in a low, wide view, which is why it only ever starts a
 check early and never decides a failure.
+
+## License
+
+The weights are released under the repository's MIT license. They were trained on the datasets above,
+whose authors are credited in the table; the SKZ dataset is CC BY-SA 4.0.
