@@ -49,6 +49,7 @@ CONF_CROP = "crop"  # [left, top, right, bottom] as fractions of the frame, set 
 CONF_EARLY_MINUTES = "early_minutes"
 CONF_LATER_INTERVAL = "later_interval"
 CONF_COMPARE_LAYERS = "compare_layers"
+CONF_LOCAL_TRIGGER = "local_trigger"
 CONF_PRINT_REPORT = "print_report"
 CONF_DAILY_LIMIT = "daily_limit"
 
@@ -75,6 +76,7 @@ DEFAULT_OPTIONS = {
     CONF_MAX_STORAGE_MB: 1024,
     CONF_CROP: None,
     CONF_COMPARE_LAYERS: 20,  # only used when a layer sensor is set
+    CONF_LOCAL_TRIGGER: False,
     CONF_PRINT_REPORT: True,
     CONF_DAILY_LIMIT: 0,  # model calls per day; 0 = no limit
 }

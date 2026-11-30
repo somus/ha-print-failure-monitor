@@ -16,6 +16,6 @@
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/somus/ha-print-failure-monitor/issues",
-  "requirements": [],
+  "requirements": ["numpy>=2.0"],
   "version": "1.0.1"
 }

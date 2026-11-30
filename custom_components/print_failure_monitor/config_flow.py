@@ -26,6 +26,7 @@ from .const import (
     CONF_INTERVAL,
     CONF_LATER_INTERVAL,
     CONF_LAYER,
+    CONF_LOCAL_TRIGGER,
     CONF_MAX_IMAGE_SIZE,
     CONF_MAX_STORAGE_MB,
     CONF_MODEL,
@@ -293,6 +294,9 @@ class PrintFailureOptionsFlow(OptionsFlowWithReload):
                             vol.Required(CONF_NO, default=current[CONF_NO]): _number(0.02, 0.95, 0.01),
                             vol.Required(CONF_COMPARE_LAYERS, default=current[CONF_COMPARE_LAYERS]): _number(0, 500),
                             vol.Required(CONF_DAILY_LIMIT, default=current[CONF_DAILY_LIMIT]): _number(0, 100000),
+                            vol.Required(
+                                CONF_LOCAL_TRIGGER, default=current[CONF_LOCAL_TRIGGER]
+                            ): selector.BooleanSelector(),
                         }
                     )
                 ),

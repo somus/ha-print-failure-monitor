@@ -13,6 +13,7 @@ from homeassistant.components.camera import async_get_image
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
@@ -47,6 +48,7 @@ from .const import (
     CONF_INTERVAL,
     CONF_LATER_INTERVAL,
     CONF_LAYER,
+    CONF_LOCAL_TRIGGER,
     CONF_MAX_IMAGE_SIZE,
     CONF_MODEL,
     CONF_NO,
@@ -73,6 +75,7 @@ from .const import (
     EVENT_FAILURE,
 )
 from .history import FrameHistory
+from .local_model import LocalModel
 from .questions import COMPARE, VISIBLE, build_questions, failure_ids, judge
 
 if TYPE_CHECKING:
@@ -120,6 +123,14 @@ RESTORE_WITHIN = timedelta(hours=1)
 # During a print, the state is saved at least this often, so restore still works after a crash.
 SAVE_HEARTBEAT = timedelta(minutes=10)
 STATE_VERSION = 1
+
+# The on-device model scores a frame this often during a print, and a score at or above LOCAL_TRIGGER_AT on a
+# failure question it knows starts a check early. On printers it never trained on, 0.4 fired on about 7% of clean
+# frames and 73% of failure frames. Triggered checks come at least LOCAL_MIN_GAP after the last check.
+LOCAL_INTERVAL = timedelta(seconds=10)
+LOCAL_TRIGGER_AT = 0.4
+LOCAL_MIN_GAP = timedelta(seconds=20)
+LOCAL_QUESTIONS = ("spaghetti", "detached", "nozzle_blob")  # warping labels were unreliable in training
 
 
 def _state_store(hass: HomeAssistant, entry_id: str) -> Store:
@@ -196,6 +207,8 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         self._check_lock = asyncio.Lock()
         self._last = Snapshot()
         self.history = FrameHistory(hass, entry.entry_id)
+        self._local: LocalModel | None = None  # loaded by async_start_local_trigger
+        self._local_busy = False
 
     @staticmethod
     def option_of(entry: ConfigEntry, key: str):
@@ -346,6 +359,47 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         if self._over_limit():
             return self._snapshot(RESULT_LIMITED)
         return await self._check(count=True)
+
+    async def async_start_local_trigger(self) -> None:
+        """Load the on-device model and score frames between checks, if the option is on."""
+        if not self.option(CONF_LOCAL_TRIGGER):
+            return
+        self._local = await self.hass.async_add_executor_job(LocalModel)
+        self.config_entry.async_on_unload(async_track_time_interval(self.hass, self._local_tick, LOCAL_INTERVAL))
+
+    async def _local_tick(self, _now: datetime) -> None:
+        """Score the current frame and start a check early if it looks like a failure."""
+        last = self._last.checked_at
+        if (
+            self._local_busy
+            or self._closed
+            or self._print_id is None
+            or self._printing_since is None  # still in the start routine
+            or self._alerted
+            or self._snoozed()
+            or self._check_lock.locked()
+            or (last is not None and dt_util.utcnow() - last < LOCAL_MIN_GAP)
+            or self._print_state() != PRINTING
+            or not self._stage_ready()
+        ):
+            return
+        questions = [q for q in LOCAL_QUESTIONS if q in self.questions]
+        if not questions:
+            return
+        self._local_busy = True
+        try:
+            image = await async_get_image(self.hass, self.config_entry.data[CONF_CAMERA])
+            scores = await self.hass.async_add_executor_job(self._local.score, image.content, self.option(CONF_CROP))
+        except Exception as err:  # noqa: BLE001  the scheduled checks carry on regardless
+            _LOGGER.debug("On-device scoring failed: %s", err)
+            return
+        finally:
+            self._local_busy = False
+        score = max(scores[q] for q in questions)
+        _LOGGER.debug("On-device scores %s", scores)
+        if score >= LOCAL_TRIGGER_AT and scores[VISIBLE] >= 0.5 and not self._over_limit():
+            _LOGGER.debug("On-device score %.2f, checking now", score)
+            await self.async_refresh()  # the normal check, which also restarts the schedule
 
     def _calls_today(self) -> int:
         today = dt_util.now().date().isoformat()
