@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.2.0...v1.3.0) (2026-11-30)
+
+
+### Features
+
+* share the on-device model and report its timings ([#14](https://github.com/somus/ha-print-failure-monitor/issues/14)) ([2049a81](https://github.com/somus/ha-print-failure-monitor/commit/2049a81e19619c33d9ee340e8c415c7fa720ad6b))
+
 ## [1.2.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.1.0...v1.2.0) (2026-11-30)
 
 
