@@ -586,15 +586,16 @@ async def test_overlapping_checks_alert_with_their_own_frame(hass, make_entry, a
     _, coordinator = await _setup(hass, make_entry)
     ask.return_value = (FAILED, {})
     await _checks(hass, coordinator, 2)  # one failure short of an alert
-    gate = asyncio.Event()
+    asking, gate = asyncio.Event(), asyncio.Event()
 
     async def slow_failed(*args, **kwargs):
+        asking.set()
         await gate.wait()
         return FAILED, {}
 
     ask.side_effect = slow_failed
     first = hass.async_create_task(coordinator.async_check_now())  # the second failure, crosses the threshold
-    await asyncio.sleep(0)
+    await asking.wait()  # the frame is fetched and downscaled in an executor first, which can take a while
     ask.side_effect = None
     ask.return_value = (CLEAN, {})
     second = hass.async_create_task(coordinator.async_refresh())  # waits for the first
