@@ -48,6 +48,7 @@ CONF_MAX_STORAGE_MB = "max_storage_mb"
 CONF_CROP = "crop"  # [left, top, right, bottom] as fractions of the frame, set in the panel; None = whole frame
 CONF_EARLY_MINUTES = "early_minutes"
 CONF_LATER_INTERVAL = "later_interval"
+CONF_CONFIRM_INTERVAL = "confirm_interval"
 CONF_COMPARE_LAYERS = "compare_layers"
 CONF_LOCAL_TRIGGER = "local_trigger"
 CONF_PRINT_REPORT = "print_report"
@@ -61,6 +62,7 @@ DEFAULT_OPTIONS = {
     CONF_INTERVAL: 30,  # for the first early_minutes of printing, when most failures start
     CONF_EARLY_MINUTES: 15,
     CONF_LATER_INTERVAL: 60,
+    CONF_CONFIRM_INTERVAL: 0,  # seconds until the next check after a failed frame; 0 = keep the schedule
     CONF_WINDOW: 4,
     CONF_REQUIRED: 3,
     CONF_YES: 0.7,

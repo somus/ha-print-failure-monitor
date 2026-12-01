@@ -1,20 +1,29 @@
 # Setup
 
-Setup has two steps.
+Setup has three steps.
 
 1. Decision model: a name for the printer, the [provider](providers.md), its API key, and
-   optionally a model. Leave the model empty to use the provider's default.
-2. Printer: the camera, the print status entity, the states that mean a print is running or
-   paused, an optional [stage sensor](#stage-sensor) and [layer sensor](#layer-sensor), and the
-   printer's pause, resume and stop buttons. The buttons are optional, but auto-pause and the
-   notification buttons need them.
+   optionally a model. Leave the model empty to use the provider's default. Before you continue,
+   the key and model are tried with one question about a blank frame, so a wrong key or a
+   mistyped model ID shows up here and not during your first print. It counts as one check.
+2. Print status: the entity that says whether the printer is printing.
+3. Printer: the camera, the states that mean a print is running or paused, an optional
+   [stage sensor](#stage-sensor) and [layer sensor](#layer-sensor), and the printer's pause,
+   resume and stop buttons. The buttons are optional, but auto-pause and the notification buttons
+   need them.
 
-The [printer guide](printers.md) lists the entity names for each printer integration.
+Step 3 comes filled in from the print status entity's device: its camera (not the sliced model's
+thumbnail), its pause, resume and stop or cancel buttons, and its current stage and layer sensors,
+where their entity IDs are the integration's usual ones. The running and paused states are chosen
+for the integration, and if the status entity lists its states you pick from that list instead of
+typing them. Check every field. A webcam that isn't part of the printer's device, or an entity you
+renamed, has to be picked by hand, and the [printer guide](printers.md) lists what to look for.
 
-Everything else is under the integration's Configure button and can change at any time (see
-[Tuning](tuning.md)). To change the provider, API key or printer entities later, use Reconfigure in
-the printer's menu; the frame history and options stay. If the provider rejects the API key, Home
-Assistant shows a repair asking for a new one.
+Everything else can change at any time; [Where each setting lives](tuning.md#where-each-setting-lives)
+says where. To change the provider, API key or printer entities later, use Reconfigure in the
+printer's menu; the frame history and options stay, and a changed key or provider is tried the
+same way as in step 1. If the provider rejects the API key during a print, Home Assistant shows a
+repair asking for a new one.
 
 ## Plate area
 

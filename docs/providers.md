@@ -19,7 +19,8 @@ is new, and it would bill cache writes above the normal input price.
 Each check sends one camera frame to the provider, or two when frames are compared with a
 [layer sensor](setup.md#layer-sensor). Frames are sent only while a print is running, when you
 press Check now or use the `check` action, and when Test settings asks the model again about your
-labeled frames. With a [plate area](setup.md#plate-area) set, only that part of the frame is sent.
+labeled frames. Setup and a changed key send one blank gray image, not a camera frame, to try the
+key. With a [plate area](setup.md#plate-area) set, only that part of the frame is sent.
 
 ## Cost
 

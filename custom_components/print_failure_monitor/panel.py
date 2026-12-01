@@ -15,6 +15,7 @@ from homeassistant.components.http import HomeAssistantView, StaticPathConfig
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.http import KEY_HASS
 from homeassistant.util import dt as dt_util
 from homeassistant.util.yaml import dump
@@ -31,6 +32,13 @@ MAX_SERIES_POINTS = 600
 RESULT_ORDER = ["failed", "unsure", "not_visible", "error", "clean"]
 # Testing new questions asks the model again for each labeled frame; this bounds the cost of one run.
 MAX_RETEST_FRAMES = 100
+# (entity domain, key) of the entities the panel's status line reads.
+STATUS_ENTITIES = (
+    ("sensor", "last_check"),
+    ("sensor", "failure_probability"),
+    ("binary_sensor", "failure"),
+    ("button", "check_now"),
+)
 
 
 async def async_setup_panel(hass: HomeAssistant, version: str) -> None:
@@ -84,11 +92,34 @@ def label_stats(records: list[dict], labels: dict[str, str]) -> dict:
     }
 
 
-def summarize(records: list[dict], since: datetime) -> dict:
-    """Stats, results per local day, and a failure-probability series downsampled for charting."""
+def _prints(checks: list[dict], events: list[dict]) -> list[dict]:
+    """The prints these checks belong to, newest first. A print's id is when it started."""
+    prints: dict[str, dict] = {}
+    for r in checks:
+        if not (print_id := r.get("print_id")):
+            continue  # a Check now between prints
+        p = prints.setdefault(print_id, {"id": print_id, "start": print_id, "checks": 0, "failed": 0, "alerts": 0})
+        p["end"] = r["at"]
+        p["checks"] += 1
+        p["failed"] += r["result"] == "failed"
+    for e in events:
+        if e["kind"] == "alert" and e.get("print_id") in prints:
+            prints[e["print_id"]]["alerts"] += 1
+    return sorted(prints.values(), key=lambda p: p["start"], reverse=True)
+
+
+def summarize(records: list[dict], since: datetime, print_id: str | None = None) -> dict:
+    """Stats, results per local day, and a failure-probability series downsampled for charting.
+
+    With print_id, everything but the list of prints covers that print alone.
+    """
     start = since.isoformat()
     checks = [r for r in records if r["kind"] == "check" and r["at"] >= start]
     events = [r for r in records if r["kind"] != "check" and r["at"] >= start]
+    prints = _prints(checks, events)
+    if print_id:
+        checks = [r for r in checks if r.get("print_id") == print_id]
+        events = [r for r in events if r.get("print_id") == print_id]
 
     by_result = Counter(r["result"] for r in checks)
     daily: dict[str, Counter] = {}
@@ -96,7 +127,11 @@ def summarize(records: list[dict], since: datetime) -> dict:
         day = dt_util.as_local(datetime.fromisoformat(r["at"])).date().isoformat()
         daily.setdefault(day, Counter())[r["result"]] += 1
 
-    points = [{"at": r["at"], "p": round(_top(r), 4), "result": r["result"]} for r in checks if _top(r) is not None]
+    points = [
+        {"id": r["id"], "at": r["at"], "p": round(_top(r), 4), "result": r["result"]}
+        for r in checks
+        if _top(r) is not None
+    ]
     if len(points) > MAX_SERIES_POINTS:  # keep each bucket's highest point so spikes survive
         size = -(-len(points) // MAX_SERIES_POINTS)
         points = [max(points[i : i + size], key=lambda p: p["p"]) for i in range(0, len(points), size)]
@@ -115,12 +150,14 @@ def summarize(records: list[dict], since: datetime) -> dict:
         },
         "daily": [{"day": day, **{k: c.get(k, 0) for k in RESULT_ORDER}} for day, c in sorted(daily.items())],
         "series": points,
+        "prints": prints,
     }
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/entries"})
 @callback
 def ws_entries(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict) -> None:
+    registry = er.async_get(hass)
     entries = [
         {
             "entry_id": e.entry_id,
@@ -128,6 +165,11 @@ def ws_entries(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
             "retention_days": e.runtime_data.option(CONF_RETENTION_DAYS),
             "camera": e.data[CONF_CAMERA],
             "crop": e.runtime_data.option(CONF_CROP),
+            # The printer's own entities, whatever they were renamed to, so the panel can show their live state.
+            "entities": {
+                key: registry.async_get_entity_id(domain, DOMAIN, f"{e.entry_id}_{key}")
+                for domain, key in STATUS_ENTITIES
+            },
         }
         for e in hass.config_entries.async_entries(DOMAIN)
         if e.state is ConfigEntryState.LOADED
@@ -140,6 +182,7 @@ def ws_entries(hass: HomeAssistant, connection: websocket_api.ActiveConnection, 
         vol.Required("type"): f"{DOMAIN}/summary",
         vol.Required("entry_id"): str,
         vol.Required("hours"): vol.All(int, vol.Range(min=1, max=24 * 366)),
+        vol.Optional("print_id"): str,
     }
 )
 @websocket_api.async_response
@@ -147,7 +190,9 @@ async def ws_summary(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     if (coordinator := _coordinator(hass, msg["entry_id"])) is None:
         connection.send_error(msg["id"], "not_found", "Printer not found")
         return
-    result = summarize(coordinator.history.records, dt_util.utcnow() - timedelta(hours=msg["hours"]))
+    result = summarize(
+        coordinator.history.records, dt_util.utcnow() - timedelta(hours=msg["hours"]), msg.get("print_id")
+    )
     result["stats"]["storage_bytes"] = await coordinator.history.async_storage_bytes()
     result["stats"]["labels"] = label_stats(coordinator.history.records, coordinator.history.labels)
     result["yes_threshold"] = coordinator.option(CONF_YES)
@@ -161,6 +206,7 @@ async def ws_summary(hass: HomeAssistant, connection: websocket_api.ActiveConnec
         vol.Required("hours"): vol.All(int, vol.Range(min=1, max=24 * 366)),
         vol.Optional("results"): [str],
         vol.Optional("labeled", default=False): bool,  # only labeled checks, from any time
+        vol.Optional("print_id"): str,
         vol.Optional("before"): vol.All(str, vol.Match(r"^\d+$")),
         vol.Optional("limit", default=48): vol.All(int, vol.Range(min=1, max=200)),
     }
@@ -182,6 +228,8 @@ def ws_frames(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
         if r["kind"] != "check" or (results and r["result"] not in results):
             continue
         if msg["labeled"] and r["id"] not in labels:
+            continue
+        if msg.get("print_id") and r.get("print_id") != msg["print_id"]:
             continue
         if before and int(r["id"]) >= int(before):
             continue

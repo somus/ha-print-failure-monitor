@@ -13,6 +13,12 @@ the yes threshold. Frames where the plate isn't visible, answers between the two
 failed API calls are skipped, so none of them ever count as "looks fine". By default an alert needs
 3 failed frames among the last 4.
 
+At the default intervals, that puts an alert one to two minutes after the first frame that shows a
+failure. To hear sooner, set [Check again after a failed frame](tuning.md#options), for example to
+10 seconds: the checks that confirm a failed frame then follow at that pace instead of waiting for
+the schedule, until an alert is raised or a frame looks fine. It's off by default and costs a
+couple of extra checks per suspected failure.
+
 ## Alerts
 
 A detected failure creates a persistent notification in Home Assistant and sends an actionable
@@ -20,6 +26,11 @@ notification to each notify service you chose in the options, for example
 `notify.mobile_app_your_phone`. Both show the frame that triggered the alert, which is the exact
 image the model judged, through a link that works for 24 hours. If frames aren't being saved, the
 phone notification shows the camera's live image instead.
+
+Failure alerts and "Print monitoring isn't working" are sent to the Home Assistant app for
+immediate delivery: at high priority on Android, so a phone that's dozing gets them right away,
+and as time-sensitive on iOS, so they show through a Focus if you allow time-sensitive
+notifications from the app. Print reports and the daily limit notice are sent normally.
 
 Tapping the phone notification, or the link in the persistent notification, opens the
 [Print failures panel](panel.md#print-failures-panel) on that frame with every question's

@@ -3,27 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
-import os
-import statistics
-import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from homeassistant.components.camera import async_get_image
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
-from homeassistant.util.hass_dict import HassKey
 
 from .alerts import (
     async_clear_failure_notification,
@@ -48,6 +41,7 @@ from .const import (
     CONF_CAMERA,
     CONF_CAMERA_DESCRIPTION,
     CONF_COMPARE_LAYERS,
+    CONF_CONFIRM_INTERVAL,
     CONF_CROP,
     CONF_DAILY_LIMIT,
     CONF_EARLY_MINUTES,
@@ -81,8 +75,9 @@ from .const import (
     DOMAIN,
     EVENT_FAILURE,
 )
+from .early_checks import EarlyChecks, async_remove_learned
 from .history import FrameHistory
-from .local_model import LEARNED, Learner, LocalModel
+from .local_model import LEARNED
 from .questions import COMPARE, VISIBLE, build_questions, failure_ids, judge
 
 if TYPE_CHECKING:
@@ -131,48 +126,17 @@ RESTORE_WITHIN = timedelta(hours=1)
 SAVE_HEARTBEAT = timedelta(minutes=10)
 STATE_VERSION = 1
 
-# The on-device model scores a frame this often during a print, and a score at or above LOCAL_TRIGGER_AT on a
-# failure question it knows starts a check early. On printers it never trained on, 0.4 fired on about 7% of clean
-# frames and 73% of failure frames. Triggered checks come at least LOCAL_MIN_GAP after the last check.
-LOCAL_INTERVAL = timedelta(seconds=10)
-LOCAL_TRIGGER_AT = 0.4
-LOCAL_MIN_GAP = timedelta(seconds=20)
-LOCAL_QUESTIONS = ("spaghetti", "detached", "nozzle_blob")  # warping labels were unreliable in training
+# A check the on-device model asks for comes at least this long after the last check.
+EARLY_CHECK_MIN_GAP = timedelta(seconds=20)
 
 
 def _state_store(hass: HomeAssistant, entry_id: str) -> Store:
     return Store(hass, STATE_VERSION, f"{DOMAIN}.{entry_id}")
 
 
-# One on-device model for every printer: it never changes after loading, and each printer keeps its own output layer.
-LOCAL_MODEL: HassKey[asyncio.Future[LocalModel]] = HassKey(f"{DOMAIN}_local_model")
-
-
-async def _local_model(hass: HomeAssistant) -> LocalModel:
-    if LOCAL_MODEL not in hass.data:
-        hass.data[LOCAL_MODEL] = hass.async_add_executor_job(LocalModel)
-    try:
-        return await hass.data[LOCAL_MODEL]
-    except Exception:
-        hass.data.pop(LOCAL_MODEL, None)  # let the next printer try again
-        raise
-
-
-def _timed(fn, *args):
-    """Run a blocking call and also return how long it took in milliseconds; for diagnostics."""
-    start = time.perf_counter()
-    result = fn(*args)
-    return result, round((time.perf_counter() - start) * 1000)
-
-
-def _learned_path(hass: HomeAssistant, entry_id: str) -> Path:
-    return Path(hass.config.path(".storage", f"{DOMAIN}.{entry_id}.learned.npz"))
-
-
 async def async_remove_state(hass: HomeAssistant, entry_id: str) -> None:
     await _state_store(hass, entry_id).async_remove()
-    with contextlib.suppress(FileNotFoundError):
-        await hass.async_add_executor_job(os.remove, _learned_path(hass, entry_id))
+    await async_remove_learned(hass, entry_id)
 
 
 def _cost(usage: dict) -> float | None:
@@ -241,13 +205,8 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         self._check_lock = asyncio.Lock()
         self._last = Snapshot()
         self.history = FrameHistory(hass, entry.entry_id)
-        self._local: LocalModel | None = None  # loaded by async_start_local_trigger
-        self._local_busy = False
-        self._learner: Learner | None = None  # this printer's frames for the on-device model, if it's on
-        self._learn_lock = asyncio.Lock()
-        self._early = False  # set while the on-device model's early check runs
-        self._score_ms: deque[int] = deque(maxlen=50)  # recent on-device scoring times, for diagnostics
-        self._refit_ms: int | None = None
+        self.early: EarlyChecks | None = None  # the on-device model, if the option is on
+        self._early_check = False  # set while a check the on-device model asked for runs
 
     @staticmethod
     def option_of(entry: ConfigEntry, key: str):
@@ -357,7 +316,12 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         early = self._printing_since is None or dt_util.utcnow() - self._printing_since < timedelta(
             minutes=self.option(CONF_EARLY_MINUTES)
         )
-        self.update_interval = timedelta(seconds=self.option(CONF_INTERVAL if early else CONF_LATER_INTERVAL))
+        seconds = self.option(CONF_INTERVAL if early else CONF_LATER_INTERVAL)
+        # A failed frame that hasn't alerted yet can be confirmed sooner than the schedule, if that's turned on.
+        confirm = self.option(CONF_CONFIRM_INTERVAL)
+        if confirm and snapshot.result == RESULT_FAILED and not self._alerted:
+            seconds = min(seconds, confirm)
+        self.update_interval = timedelta(seconds=seconds)
         return snapshot
 
     async def _update(self) -> Snapshot:
@@ -397,26 +361,16 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         self._printing_since = self._printing_since or dt_util.utcnow()
         if self._over_limit():
             return self._snapshot(RESULT_LIMITED)
-        return await self._check(count=True, scheduled=not self._early)
+        return await self._check(count=True, scheduled=not self._early_check)
 
-    async def async_start_local_trigger(self) -> None:
+    async def async_start_early_checks(self) -> None:
         """Load the on-device model and score frames between checks, if the option is on."""
-        if not self.option(CONF_LOCAL_TRIGGER):
-            return
-        self._local = await _local_model(self.hass)
-        self._learner = Learner(self._local, _learned_path(self.hass, self.config_entry.entry_id), self._source())
-        await self.hass.async_add_executor_job(self._learner.load)
-        self.config_entry.async_on_unload(async_track_time_interval(self.hass, self._local_tick, LOCAL_INTERVAL))
+        if self.option(CONF_LOCAL_TRIGGER):
+            self.early = await EarlyChecks.async_start(self, self._source())
 
     def learner_stats(self) -> dict | None:
         """The on-device model's learned frames and timings on this machine; None when it's off."""
-        if not self._learner:
-            return None
-        return {
-            **self._learner.stats(),
-            "score_ms": statistics.median(self._score_ms) if self._score_ms else None,
-            "refit_ms": self._refit_ms,
-        }
+        return self.early.stats() if self.early else None
 
     def _source(self) -> str:
         """Where learned frames and answers come from. They don't carry over to another camera view, nor to
@@ -432,73 +386,33 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
             ]
         )
 
-    async def _learn(self, frame: bytes, answers: dict[str, float], scheduled: bool) -> None:
-        """Keep a checked frame and the decision model's answers for the on-device model to learn from."""
-        learner, source = self._learner, self._learner.source
-        try:
-            feats = await self.hass.async_add_executor_job(learner.model.embed, frame)
-        except Exception as err:  # noqa: BLE001  learning is best effort
-            _LOGGER.debug("On-device model couldn't read the frame: %s", err)
-            return
-        async with self._learn_lock:
-            if learner.source == source:  # not cropped differently meanwhile
-                learner.add(feats, answers, scheduled)
-
-    async def _learn_from_print(self) -> None:
-        """After a print, refit the on-device model on this printer's frames and save them."""
-        learner = self._learner
-        async with self._learn_lock:
-            try:
-                new_frames = learner.added
-                refit, ms = await self.hass.async_add_executor_job(_timed, learner.fit)
-                if refit:
-                    _LOGGER.debug("On-device model refit on %s frames", learner.fitted_on)
-                if new_frames and not learner.added:  # a refit ran, kept or not (fit skips with too few frames)
-                    self._refit_ms = ms
-                await self.hass.async_add_executor_job(learner.save)
-            except Exception as err:  # noqa: BLE001  the shipped or last good fit stays in use
-                _LOGGER.warning("On-device model learning failed: %s", err)
-
-    async def _local_tick(self, _now: datetime) -> None:
-        """Score the current frame and start a check early if it looks like a failure."""
+    def early_check_allowed(self) -> bool:
+        """Whether the on-device model may score a frame and ask for a check now."""
         last = self._last.checked_at
-        if (
-            self._local_busy
-            or self._closed
+        return not (
+            self._closed
             or self._print_id is None
             or self._printing_since is None  # still in the start routine
             or self._alerted
             or self._snoozed()
             or self._check_lock.locked()
-            or (last is not None and dt_util.utcnow() - last < LOCAL_MIN_GAP)
+            or (last is not None and dt_util.utcnow() - last < EARLY_CHECK_MIN_GAP)
             or self._print_state() != PRINTING
             or not self._stage_ready()
-        ):
+        )
+
+    async def async_check_early(self) -> None:
+        """Run the normal check now, which also restarts the schedule. Marked as not a scheduled sample."""
+        if self._over_limit():
             return
-        questions = [q for q in LOCAL_QUESTIONS if q in self.questions]
-        if not questions:
-            return
-        self._local_busy = True
+        self._early_check = True
         try:
-            image = await async_get_image(self.hass, self.config_entry.data[CONF_CAMERA])
-            scores, ms = await self.hass.async_add_executor_job(
-                _timed, self._local.score, image.content, self.option(CONF_CROP), self._learner.out
-            )
-            self._score_ms.append(ms)
-        except Exception as err:  # noqa: BLE001  the scheduled checks carry on regardless
-            _LOGGER.debug("On-device scoring failed: %s", err)
-            return
+            await self.async_refresh()
         finally:
-            self._local_busy = False
-        score = max(scores[q] for q in questions)
-        _LOGGER.debug("On-device scores %s", scores)
-        if score >= LOCAL_TRIGGER_AT and scores[VISIBLE] >= 0.5 and not self._over_limit():
-            _LOGGER.debug("On-device score %.2f, checking now", score)
-            self._early = True
-            try:
-                await self.async_refresh()  # the normal check, which also restarts the schedule
-            finally:
-                self._early = False
+            self._early_check = False
+
+    async def async_camera_image(self):
+        return await async_get_image(self.hass, self.config_entry.data[CONF_CAMERA])
 
     def _calls_today(self) -> int:
         today = dt_util.now().date().isoformat()
@@ -526,9 +440,9 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
                 async_send_print_report(self, self._print_id, status.state if status else STATE_UNAVAILABLE),
                 f"{DOMAIN} print report",
             )
-        if self._learner and self._learner.added:
+        if self.early and self.early.unsaved:
             self.config_entry.async_create_background_task(
-                self.hass, self._learn_from_print(), f"{DOMAIN} on-device learning"
+                self.hass, self.early.async_learn_from_print(), f"{DOMAIN} on-device learning"
             )
         self._reset()
         self._print_id = None
@@ -545,9 +459,8 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
     async def async_shutdown(self) -> None:
         self._closed = True
         await self._store.async_save(self.saved_state())  # restarts and option reloads keep the alert
-        if self._learner and self._learner.added:  # frames not yet saved, from a print still running
-            async with self._learn_lock:
-                await self.hass.async_add_executor_job(self._learner.save)
+        if self.early:
+            await self.early.async_save()
         await super().async_shutdown()
 
     @property
@@ -695,9 +608,9 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         _LOGGER.debug("Answers %s -> %s", answers, result)
         if count and answers[VISIBLE] >= self.option(CONF_YES):
             self._keep_for_compare(layer, frame, frame_type)
-        if self._learner and self._print_id and answers[VISIBLE] >= 0.5:
+        if self.early and self._print_id and answers[VISIBLE] >= 0.5:
             self.config_entry.async_create_background_task(
-                self.hass, self._learn(frame, answers, scheduled), f"{DOMAIN} on-device learning"
+                self.hass, self.early.async_learn(frame, answers, scheduled), f"{DOMAIN} on-device learning"
             )
 
         if count and result_verdict is not None:
@@ -830,8 +743,8 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         )
         if key == CONF_CROP:
             self._earlier = []  # frames cropped differently can't be compared
-            if self._learner:  # nor learned from: start over from the shipped model
-                self._learner.start_over(self._source())
+            if self.early:  # nor learned from: start over from the shipped model
+                self.early.start_over(self._source())
         if key == CONF_ENABLED and not value:
             self._end_print()
             self.async_set_updated_data(self._snapshot(RESULT_IDLE))

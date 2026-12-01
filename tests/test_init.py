@@ -116,9 +116,30 @@ async def test_alert_without_auto_pause(hass, make_entry, ask, notifications):
     assert [a["title"] for a in data["data"]["actions"]] == ["Pause", "Stop", "Continue"]
     assert data["data"]["image"].startswith("/api/print_failure_monitor/frame/")
     assert "?" not in data["data"]["image"]  # the iOS app escapes a query string into the path
+    # delivered right away on a dozing Android phone, and through an iOS Focus
+    assert data["data"]["ttl"] == 0 and data["data"]["priority"] == "high"
+    assert data["data"]["push"] == {"interruption-level": "time-sensitive"}
 
     await _checks(hass, coordinator, 3)
     assert len(notifications) == 1  # one alert per failure, not one per frame
+
+
+async def test_failed_frame_is_confirmed_sooner_when_turned_on(hass, make_entry, ask, notifications):
+    """With a confirm interval, the next check after a failed frame comes sooner, until the alert is raised."""
+    _, coordinator = await _setup(hass, make_entry, confirm_interval=10)
+    assert coordinator.update_interval == timedelta(seconds=30)  # a clean frame keeps the schedule
+    ask.return_value = (FAILED, {})
+    await _checks(hass, coordinator, 2)
+    assert coordinator.update_interval == timedelta(seconds=10)
+    await _checks(hass, coordinator, 1)
+    assert len(notifications) == 1
+    assert coordinator.update_interval == timedelta(seconds=30)  # alerted: nothing left to confirm
+
+
+async def test_failed_frame_keeps_the_schedule_by_default(hass, make_entry, ask):
+    ask.return_value = (FAILED, {})
+    _, coordinator = await _setup(hass, make_entry)
+    assert coordinator.update_interval == timedelta(seconds=30)
 
 
 async def test_auto_pause_then_resume(hass, make_entry, ask, notifications):
@@ -1123,6 +1144,6 @@ async def test_printers_share_one_on_device_model(hass, make_entry, ask):
     assert await hass.config_entries.async_setup(second.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
     a, b = first.runtime_data, second.runtime_data
-    assert a._local is b._local
-    assert a._learner is not b._learner
-    assert a._learner.out[0] is not b._learner.out[0]
+    assert a.early.model is b.early.model
+    assert a.early.learner is not b.early.learner
+    assert a.early.learner.out[0] is not b.early.learner.out[0]

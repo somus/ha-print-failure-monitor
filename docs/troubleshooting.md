@@ -2,6 +2,11 @@
 
 ## Common problems
 
+Setup says the provider rejected the API key, or didn't answer the test question. Setup asks the
+model one question before it continues. A rejected key is usually one for a different provider than
+the one selected. "Didn't answer the test question" comes with the provider's own error, most
+often a model ID it doesn't serve; leave Model empty to use the provider's default.
+
 Many checks come back Unsure at the start of a print. The printer reports the print as running
 while it levels, heats and purges, and those frames look odd. Set a
 [stage sensor](setup.md#stage-sensor) if your printer has one.
