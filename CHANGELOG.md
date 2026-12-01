@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.3.0...v1.4.0) (2026-12-01)
+
+
+### Features
+
+* guided setup, faster alert delivery and print navigation in the panel ([#17](https://github.com/somus/ha-print-failure-monitor/issues/17)) ([0cae2e7](https://github.com/somus/ha-print-failure-monitor/commit/0cae2e75a7424d22dd11c02207096650c077232d))
+
 ## [1.3.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.2.0...v1.3.0) (2026-11-30)
 
 
