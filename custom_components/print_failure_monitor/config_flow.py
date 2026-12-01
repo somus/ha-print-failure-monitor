@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import io
 import re
 from collections.abc import Mapping
 from typing import Any
 
+import aiohttp
 import probatio as vol
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult, OptionsFlowWithReload
-from homeassistant.core import callback
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import section
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from PIL import Image
 
-from .api import PROVIDERS
+from .api import MIN_SHORT_SIDE, PROVIDERS, AuthError, ask
 from .const import (
     CONF_ACTIVE_STATES,
     CONF_API_KEY,
@@ -21,6 +26,7 @@ from .const import (
     CONF_CAMERA,
     CONF_CAMERA_DESCRIPTION,
     CONF_COMPARE_LAYERS,
+    CONF_CONFIRM_INTERVAL,
     CONF_DAILY_LIMIT,
     CONF_EARLY_MINUTES,
     CONF_INTERVAL,
@@ -55,7 +61,7 @@ from .const import (
     DOMAIN,
 )
 from .history import SAVE_MODES
-from .questions import COMPARE, build_questions
+from .questions import BUILTIN, COMPARE, DEFAULT_CAMERA_DESCRIPTION, VISIBLE, build_questions
 
 CONF_NAME = "name"
 QUESTION_FIELDS = {"instructions", "yes_means", "no_means"}
@@ -89,20 +95,122 @@ def _provider_fields(values: dict, key_required: bool) -> dict:
     }
 
 
-def _printer_fields(values: dict) -> dict:
-    states = selector.TextSelector(selector.TextSelectorConfig(multiple=True))
+def _printer_fields(values: dict, status_options: list[str], with_status: bool = True) -> dict:
+    """The printer's entities. status_options are the states the status sensor says it can have, offered as
+    choices; a sensor that doesn't list them gets free text.
+    """
+    text = selector.TextSelector(selector.TextSelectorConfig(multiple=True))
+    states = (
+        selector.SelectSelector(selector.SelectSelectorConfig(options=status_options, multiple=True, custom_value=True))
+        if status_options
+        else text
+    )
+    status = {
+        vol.Required(CONF_PRINT_STATUS, **_suggested(values, CONF_PRINT_STATUS)): _entity(["sensor", "binary_sensor"])
+    }
     return {
         vol.Required(CONF_CAMERA, **_suggested(values, CONF_CAMERA)): _entity("camera"),
-        vol.Required(CONF_PRINT_STATUS, **_suggested(values, CONF_PRINT_STATUS)): _entity(["sensor", "binary_sensor"]),
-        vol.Required(CONF_ACTIVE_STATES, default=values.get(CONF_ACTIVE_STATES, ["running"])): states,
+        **(status if with_status else {}),
+        vol.Required(CONF_ACTIVE_STATES, default=values.get(CONF_ACTIVE_STATES, ["printing"])): states,
         vol.Optional(CONF_PAUSED_STATES, default=values.get(CONF_PAUSED_STATES, DEFAULT_PAUSED_STATES)): states,
         vol.Optional(CONF_STAGE, **_suggested(values, CONF_STAGE)): _entity("sensor"),
-        vol.Optional(CONF_STAGE_STATES, default=values.get(CONF_STAGE_STATES, DEFAULT_STAGE_STATES)): states,
+        vol.Optional(CONF_STAGE_STATES, default=values.get(CONF_STAGE_STATES, DEFAULT_STAGE_STATES)): text,
         vol.Optional(CONF_LAYER, **_suggested(values, CONF_LAYER)): _entity("sensor"),
         vol.Optional(CONF_PAUSE_BUTTON, **_suggested(values, CONF_PAUSE_BUTTON)): _entity("button"),
         vol.Optional(CONF_RESUME_BUTTON, **_suggested(values, CONF_RESUME_BUTTON)): _entity("button"),
         vol.Optional(CONF_STOP_BUTTON, **_suggested(values, CONF_STOP_BUTTON)): _entity("button"),
     }
+
+
+# What the printer step is prefilled with, worked out from the status entity. docs/printers.md lists the same
+# entities and states per integration for anyone filling them in by hand.
+RUNNING_STATES = ("running", "printing", "printing_sd", "printing_streaming")
+RUNNING_BY_PLATFORM = {"bambu_lab": ["running"], "octoprint": ["printing", "printing_sd", "printing_streaming"]}
+# Elegoo reports its start routine and filament loads as these; as paused states they don't end the print.
+PAUSED_BY_PLATFORM = {"elegoo_printer": ["preheating", "leveling", "homing", "auto_feeding"]}
+# field -> (entity domain, what its object ID ends in), matched among the entities of the status entity's device
+SIBLINGS = {
+    CONF_PAUSE_BUTTON: ("button", re.compile(r"(^|_)pause(_print|_printing|_job)?$")),
+    CONF_RESUME_BUTTON: ("button", re.compile(r"(^|_)resume(_print|_printing|_job)?$")),
+    CONF_STOP_BUTTON: ("button", re.compile(r"(^|_)(stop|cancel)(_print|_printing|_job)?$")),
+    CONF_STAGE: ("sensor", re.compile(r"_current_stage$")),
+    CONF_LAYER: ("sensor", re.compile(r"_(current|working)_layer$")),
+}
+# Camera entities that show the sliced model's picture, not the printer.
+NOT_LIVE = re.compile(r"thumbnail|preview")
+
+
+def status_options(hass: HomeAssistant, status_entity: str) -> list[str]:
+    """The states the status sensor lists for itself, if it does."""
+    state = hass.states.get(status_entity)
+    return list((state.attributes.get("options") if state else None) or [])
+
+
+@callback
+def suggest_printer(hass: HomeAssistant, status_entity: str) -> dict:
+    """Running and paused states for the status entity, and the camera, buttons and sensors on its device."""
+    registry = er.async_get(hass)
+    entry = registry.async_get(status_entity)
+    platform = entry.platform if entry else None
+    options = status_options(hass, status_entity)
+
+    if status_entity.startswith("binary_sensor."):
+        active = ["on"]
+    else:
+        active = [s for s in RUNNING_STATES if s in options] or RUNNING_BY_PLATFORM.get(platform, ["printing"])
+    paused = [*DEFAULT_PAUSED_STATES, *PAUSED_BY_PLATFORM.get(platform, [])]
+    if options:  # leave out states this sensor never reports
+        paused = [s for s in paused if s in options] or paused
+    suggested: dict[str, Any] = {CONF_ACTIVE_STATES: active, CONF_PAUSED_STATES: paused}
+
+    if entry is None or entry.device_id is None:
+        return suggested
+    siblings = sorted(e.entity_id for e in er.async_entries_for_device(registry, entry.device_id))
+    cameras = [e for e in siblings if e.startswith("camera.") and not NOT_LIVE.search(e)]
+    if cameras:
+        suggested[CONF_CAMERA] = cameras[0]
+    for field, (domain, ending) in SIBLINGS.items():
+        matches = [e for e in siblings if e.startswith(f"{domain}.") and ending.search(e)]
+        if matches:
+            suggested[field] = matches[0]
+    return suggested
+
+
+def _test_image() -> bytes:
+    """A blank frame of the smallest size providers accept, for trying the key. Blocking; run in an executor."""
+    out = io.BytesIO()
+    Image.new("RGB", (MIN_SHORT_SIDE, MIN_SHORT_SIDE), (128, 128, 128)).save(out, "JPEG")
+    return out.getvalue()
+
+
+async def provider_problem(
+    hass: HomeAssistant, provider: str, api_key: str, model: str = "", base_url: str = ""
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Ask the model one question about a blank frame. Returns (errors, placeholders), empty when it answered.
+
+    A wrong key or model ID would otherwise only show up during the first print.
+    """
+    image = await hass.async_add_executor_job(_test_image)
+    try:
+        await ask(
+            async_get_clientsession(hass),
+            provider=provider,
+            base_url=base_url or PROVIDERS[provider][0],
+            api_key=api_key,
+            model=model or PROVIDERS[provider][1],
+            questions={VISIBLE: BUILTIN[VISIBLE]},
+            camera_description=DEFAULT_CAMERA_DESCRIPTION,
+            image=image,
+            content_type="image/jpeg",
+            timeout=DEFAULT_OPTIONS[CONF_TIMEOUT],
+        )
+    except AuthError:
+        return {CONF_API_KEY: "invalid_auth"}, {}
+    except aiohttp.ClientError, TimeoutError:
+        return {"base": "cannot_connect"}, {}
+    except Exception as err:  # noqa: BLE001  shown on the form: a rejected model ID, an unexpected answer
+        return {"base": "provider_error"}, {"error": str(err)[:300]}
+    return {}, {}
 
 
 def validate_questions(value: Any) -> dict:
@@ -151,22 +259,41 @@ class PrintFailureConfigFlow(ConfigFlow, domain=DOMAIN):
         self._model = ""
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        errors: dict[str, str] = {}
+        placeholders = {"error": ""}
+        values = user_input or {}
         if user_input is not None:
             self._title = user_input[CONF_NAME]
             self._model = user_input.get(CONF_MODEL, "").strip()
             self._data = {CONF_PROVIDER: user_input[CONF_PROVIDER], CONF_API_KEY: user_input[CONF_API_KEY]}
-            return await self.async_step_printer()
+            errors, found = await provider_problem(
+                self.hass, user_input[CONF_PROVIDER], user_input[CONF_API_KEY], self._model
+            )
+            placeholders.update(found)
+            if not errors:
+                return await self.async_step_status()
 
         schema = vol.Schema(
             {
-                vol.Required(CONF_NAME, default="3D printer"): selector.TextSelector(),
-                **_provider_fields({}, key_required=True),
-                vol.Optional(CONF_MODEL): selector.TextSelector(),
+                vol.Required(CONF_NAME, default=values.get(CONF_NAME, "3D printer")): selector.TextSelector(),
+                **_provider_fields(values, key_required=True),
+                vol.Optional(CONF_MODEL, **_suggested(values, CONF_MODEL)): selector.TextSelector(),
             }
         )
-        return self.async_show_form(step_id="user", data_schema=schema)
+        return self.async_show_form(
+            step_id="user", data_schema=schema, errors=errors, description_placeholders=placeholders
+        )
+
+    async def async_step_status(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """The print status entity first: the next step is filled in from its device."""
+        if user_input is not None:
+            self._data[CONF_PRINT_STATUS] = user_input[CONF_PRINT_STATUS]
+            return await self.async_step_printer()
+        schema = vol.Schema({vol.Required(CONF_PRINT_STATUS): _entity(["sensor", "binary_sensor"])})
+        return self.async_show_form(step_id="status", data_schema=schema)
 
     async def async_step_printer(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        status = self._data[CONF_PRINT_STATUS]
         if user_input is not None:
             await self.async_set_unique_id(user_input[CONF_CAMERA])
             self._abort_if_unique_id_configured()
@@ -176,32 +303,58 @@ class PrintFailureConfigFlow(ConfigFlow, domain=DOMAIN):
                 options={**DEFAULT_OPTIONS, CONF_MODEL: self._model},
             )
 
-        return self.async_show_form(step_id="printer", data_schema=vol.Schema(_printer_fields({})))
+        fields = _printer_fields(suggest_printer(self.hass, status), status_options(self.hass, status), False)
+        return self.async_show_form(step_id="printer", data_schema=vol.Schema(fields))
 
     async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Change the provider, key and printer entities without losing the frame history."""
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
+        placeholders = {"error": ""}
         if user_input is not None:
             camera = user_input[CONF_CAMERA]
-            taken = any(e.unique_id == camera and e.entry_id != entry.entry_id for e in self._async_current_entries())
-            if taken:
+            # Built from the form alone, so emptied optional fields drop out; a blank key keeps the old one.
+            data = {**user_input, CONF_API_KEY: user_input.get(CONF_API_KEY) or entry.data[CONF_API_KEY]}
+            if any(e.unique_id == camera and e.entry_id != entry.entry_id for e in self._async_current_entries()):
                 errors[CONF_CAMERA] = "camera_taken"
-            else:
-                # Built from the form alone, so emptied optional fields drop out; a blank key keeps the old one.
-                data = {**user_input, CONF_API_KEY: user_input.get(CONF_API_KEY) or entry.data[CONF_API_KEY]}
+            elif (data[CONF_PROVIDER], data[CONF_API_KEY]) != (entry.data[CONF_PROVIDER], entry.data[CONF_API_KEY]):
+                # The model and base URL options belong to the old provider, so they only apply to a new key.
+                same = data[CONF_PROVIDER] == entry.data[CONF_PROVIDER]
+                errors, found = await provider_problem(
+                    self.hass,
+                    data[CONF_PROVIDER],
+                    data[CONF_API_KEY],
+                    entry.options.get(CONF_MODEL, "") if same else "",
+                    entry.options.get(CONF_BASE_URL, "") if same else "",
+                )
+                placeholders.update(found)
+            if not errors:
                 return self.async_update_reload_and_abort(entry, unique_id=camera, data=data)
         values = {**entry.data, **(user_input or {})}
-        schema = vol.Schema({**_provider_fields(values, key_required=False), **_printer_fields(values)})
-        return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)
+        options = status_options(self.hass, values[CONF_PRINT_STATUS])
+        schema = vol.Schema({**_provider_fields(values, key_required=False), **_printer_fields(values, options)})
+        return self.async_show_form(
+            step_id="reconfigure", data_schema=schema, errors=errors, description_placeholders=placeholders
+        )
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         entry = self._get_reauth_entry()
+        errors: dict[str, str] = {}
+        placeholders = {"name": entry.title, "error": ""}
         if user_input is not None:
-            return self.async_update_reload_and_abort(entry, data_updates={CONF_API_KEY: user_input[CONF_API_KEY]})
+            errors, found = await provider_problem(
+                self.hass,
+                entry.data[CONF_PROVIDER],
+                user_input[CONF_API_KEY],
+                entry.options.get(CONF_MODEL, ""),
+                entry.options.get(CONF_BASE_URL, ""),
+            )
+            placeholders.update(found)
+            if not errors:
+                return self.async_update_reload_and_abort(entry, data_updates={CONF_API_KEY: user_input[CONF_API_KEY]})
         schema = vol.Schema(
             {
                 vol.Required(CONF_API_KEY): selector.TextSelector(
@@ -210,7 +363,7 @@ class PrintFailureConfigFlow(ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(
-            step_id="reauth_confirm", data_schema=schema, description_placeholders={"name": entry.title}
+            step_id="reauth_confirm", data_schema=schema, errors=errors, description_placeholders=placeholders
         )
 
     @staticmethod
@@ -241,6 +394,7 @@ class PrintFailureOptionsFlow(OptionsFlowWithReload):
                 CONF_INTERVAL,
                 CONF_EARLY_MINUTES,
                 CONF_LATER_INTERVAL,
+                CONF_CONFIRM_INTERVAL,
                 CONF_COMPARE_LAYERS,
                 CONF_DAILY_LIMIT,
                 CONF_WINDOW,
@@ -261,7 +415,13 @@ class PrintFailureOptionsFlow(OptionsFlowWithReload):
             # A default would put the old value back when the field is emptied; a suggestion doesn't.
             return {"description": {"suggested_value": current[key]}}
 
-        notify_services = sorted(f"notify.{name}" for name in self.hass.services.async_services_for_domain("notify"))
+        # Without the ones that can't take an alert: send_message needs an entity to send to, and a persistent
+        # notification is created anyway.
+        notify_services = sorted(
+            f"notify.{name}"
+            for name in self.hass.services.async_services_for_domain("notify")
+            if name not in ("send_message", "persistent_notification")
+        )
         schema = vol.Schema(
             {
                 vol.Required("alerts"): section(
@@ -287,6 +447,9 @@ class PrintFailureOptionsFlow(OptionsFlowWithReload):
                             ),
                             vol.Required(CONF_LATER_INTERVAL, default=current[CONF_LATER_INTERVAL]): _number(
                                 10, 600, unit="s"
+                            ),
+                            vol.Required(CONF_CONFIRM_INTERVAL, default=current[CONF_CONFIRM_INTERVAL]): _number(
+                                0, 600, unit="s"
                             ),
                             vol.Required(CONF_WINDOW, default=current[CONF_WINDOW]): _number(1, 20),
                             vol.Required(CONF_REQUIRED, default=current[CONF_REQUIRED]): _number(1, 20),

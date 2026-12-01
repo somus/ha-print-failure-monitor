@@ -1,5 +1,8 @@
 # Printers
 
+Setup fills in most of this itself once you pick the print status entity; see
+[Setup](setup.md). Use this page to check what it suggested, and for anything it left empty.
+
 Replace `<device>` with your printer's device name as it appears in its entity IDs.
 
 | Integration | Camera | Print status | Running states | Pause button | Stage sensor | Layer sensor |
@@ -52,5 +55,6 @@ Assistant's generic camera or ESPHome integration and use that entity.
 
 The print status reads `preheating`, `leveling`, `homing` or `auto_feeding` during the start
 routine and `printing` only while it prints, so the start routine is skipped without a stage
-sensor. Add those four to the paused states as well. Otherwise a filament load in the middle of a
-print counts as the print ending, which clears an alert and sends the print report early.
+sensor. Those four belong in the paused states as well, and setup adds them for you. Without them
+a filament load in the middle of a print counts as the print ending, which clears an alert and
+sends the print report early.

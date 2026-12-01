@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Decision model",
-        "description": "Each check sends one camera frame to the provider's decision model and asks whether the print has failed.",
+        "description": "Each check sends one camera frame to the provider's decision model and asks whether the print has failed. The key and model are tried once with a blank frame before you continue.",
         "data": {
           "name": "Name",
           "provider": "Provider",
@@ -16,12 +16,21 @@
           "model": "Leave empty for the provider's default: google/gemini-decision-1 on OpenRouter, gemini-decision-1 on Google, gpt-6-luna on OpenAI."
         }
       },
+      "status": {
+        "title": "Print status",
+        "description": "Pick the entity that says whether the printer is printing, from the printer's own integration (ha-bambulab, Moonraker, OctoPrint, PrusaLink, ...). The next step is filled in from its device.",
+        "data": {
+          "print_status": "Print status"
+        },
+        "data_description": {
+          "print_status": "Frames are only checked while this entity is in a running state, which you confirm in the next step."
+        }
+      },
       "printer": {
         "title": "Printer",
-        "description": "Pick the printer's entities from its own integration (ha-bambulab, Moonraker, OctoPrint, PrusaLink, ...).",
+        "description": "Filled in from the print status entity's device where its entities could be recognised. Check each one, and fill in what's missing.",
         "data": {
           "camera": "Camera",
-          "print_status": "Print status",
           "active_states": "States that mean a print is running",
           "pause_button": "Pause button",
           "resume_button": "Resume button",
@@ -33,8 +42,7 @@
         },
         "data_description": {
           "camera": "A camera that shows the build plate.",
-          "print_status": "Frames are only checked while this entity is in one of the states below.",
-          "active_states": "For example running (Bambu Lab) or printing (Moonraker, PrusaLink, Creality, OctoPrint).",
+          "active_states": "For example running (Bambu Lab) or printing (Moonraker, PrusaLink, Creality, OctoPrint). If the status entity lists its states, pick from them.",
           "pause_button": "Used for auto-pause and the Pause notification action.",
           "resume_button": "Used by the Resume and Continue notification actions.",
           "stop_button": "Used by the Stop notification action.",
@@ -66,7 +74,7 @@
           "api_key": "Leave empty to keep the current key.",
           "camera": "A camera that shows the build plate.",
           "print_status": "Frames are only checked while this entity is in one of the states below.",
-          "active_states": "For example running (Bambu Lab) or printing (Moonraker, PrusaLink, Creality, OctoPrint).",
+          "active_states": "For example running (Bambu Lab) or printing (Moonraker, PrusaLink, Creality, OctoPrint). If the status entity lists its states, pick from them.",
           "pause_button": "Used for auto-pause and the Pause notification action.",
           "resume_button": "Used by the Resume and Continue notification actions.",
           "stop_button": "Used by the Stop notification action.",
@@ -90,7 +98,10 @@
       "reauth_successful": "Saved. Checks will use the new key."
     },
     "error": {
-      "camera_taken": "Another printer already uses this camera."
+      "camera_taken": "Another printer already uses this camera.",
+      "invalid_auth": "The provider rejected this API key.",
+      "cannot_connect": "Couldn't reach the provider. Check the internet connection and try again.",
+      "provider_error": "The provider didn't answer the test question: {error}"
     }
   },
   "options": {
@@ -125,7 +136,8 @@
               "later_interval": "Then check every",
               "compare_layers": "Compare frames this many layers apart",
               "daily_limit": "Daily check limit",
-              "local_trigger": "Early checks from the on-device model"
+              "local_trigger": "Early checks from the on-device model",
+              "confirm_interval": "Check again after a failed frame"
             },
             "data_description": {
               "window": "How many recent checked frames count toward a failure.",
@@ -137,7 +149,8 @@
               "later_interval": "How often to check for the rest of the print.",
               "compare_layers": "Needs a layer sensor (Reconfigure). Each check also sends a frame from this many layers earlier, to catch a part that stopped growing. Enough layers for visible growth: 20 is about 4 mm at 0.2 mm layers. 0 turns it off.",
               "daily_limit": "Stops automatic checks for the rest of the day once this many model calls were made, with one notification. Check now still works. 0 means no limit.",
-              "local_trigger": "Scores a frame on this machine every 10 seconds during a print and runs a check right away when it looks like a failure, instead of waiting for the next scheduled one. Only the decision model's answers raise alerts. It learns this printer from the decision model's answers after each print, keeping up to about 2 MB of frame data in Home Assistant's storage. Adds some CPU use and a few extra checks."
+              "local_trigger": "Scores a frame on this machine every 10 seconds during a print and runs a check right away when it looks like a failure, instead of waiting for the next scheduled one. Only the decision model's answers raise alerts. It learns this printer from the decision model's answers after each print, keeping up to about 2 MB of frame data in Home Assistant's storage. Adds some CPU use and a few extra checks.",
+              "confirm_interval": "How soon to check again after a frame that shows a failure, until an alert is raised or a frame looks fine. A failure then alerts sooner, for a couple of extra checks. 0 keeps the normal schedule."
             }
           },
           "history": {

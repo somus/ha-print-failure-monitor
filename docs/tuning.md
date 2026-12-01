@@ -1,8 +1,21 @@
 # Tuning
 
+## Where each setting lives
+
+| What | Where |
+|---|---|
+| Alerts, check timing, thresholds, frame history, model, questions | Settings > Devices & services > Print Failure Monitor > the printer's Configure (the gear icon). Every option is listed [below](#options) |
+| Provider, API key, camera, print status and its states, stage and layer sensors, pause, resume and stop buttons | The same page > the printer's three-dot menu > Reconfigure. See [Setup](setup.md) |
+| Plate area | The Print failures panel in the sidebar > Plate area. See [Setup](setup.md#plate-area) |
+| Thresholds and questions, tried on your labeled frames first | The Print failures panel > Test settings. See [Labels and Test settings](panel.md#labels-and-test-settings) |
+| Monitoring on or off, auto-pause on or off | The Monitoring and Auto-pause switches on the printer's device page, which you can also put on a dashboard or use in automations |
+
+Plate area, Test settings and Reconfigure need an administrator.
+
 ## Options
 
-These are under the integration's Configure button.
+These are under the printer's Configure (the gear icon) in Settings > Devices & services > Print
+Failure Monitor. Each field has a description under it in the form.
 
 | Section | Option | Default | Notes |
 |---|---|---|---|
@@ -13,6 +26,7 @@ These are under the integration's Configure button.
 | Detection | Check every (early) | 30 s | For the early phase of a print |
 | | Early phase | 15 min | Counted from when it starts printing. 0 uses the later interval throughout |
 | | Then check every | 60 s | For the rest of the print |
+| | Check again after a failed frame | 0 s | After a frame that shows a failure, the next check comes this soon, until an alert is raised or a frame looks fine. 0 keeps the schedule. See [When checks run](alerts.md#when-checks-run) |
 | | Frames to remember | 4 | |
 | | Failed frames needed | 3 | No more than frames to remember |
 | | Yes threshold | 0.7 | An answer above this counts as yes |

@@ -47,6 +47,11 @@ MOBILE_ACTION_EVENT = "mobile_app_notification_action"
 FRAME_LINK_LIFETIME = timedelta(hours=24)
 
 
+# Delivery settings for alerts that can't wait. Android holds a normal push while the phone dozes unless it has
+# high priority and no time to live; iOS shows a time-sensitive one through a Focus.
+URGENT = {"ttl": 0, "priority": "high", "push": {"interruption-level": "time-sensitive"}}
+
+
 def _tag(entry: ConfigEntry) -> str:
     """Id of the persistent notification and tag of the phone notification, so either can be replaced or cleared."""
     return f"{DOMAIN}_{entry.entry_id}"
@@ -133,6 +138,7 @@ async def async_send_failure_notification(
             # Tapping the notification opens the panel on this frame: url on iOS, clickAction on Android.
             "url": links.panel,
             "clickAction": links.panel,
+            **URGENT,
         },
     }
     await _notify(coordinator, payload)
@@ -210,7 +216,11 @@ async def async_send_monitoring_down(coordinator: PrintFailureCoordinator, check
     show_monitoring_down(coordinator, checks, error)
     await _notify(
         coordinator,
-        {"title": DOWN_TITLE, "message": _down_message(entry, checks, error), "data": {"tag": _down_tag(entry)}},
+        {
+            "title": DOWN_TITLE,
+            "message": _down_message(entry, checks, error),
+            "data": {"tag": _down_tag(entry), **URGENT},
+        },
     )
 
 

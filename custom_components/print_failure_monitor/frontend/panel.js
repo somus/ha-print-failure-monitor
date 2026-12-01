@@ -7,6 +7,13 @@ const RANGES = [
   { hours: 168, label: "7 days" },
   { hours: 720, label: "30 days" },
 ];
+// Offered only when the printer keeps history for longer than `over` days.
+const LONG_RANGES = [
+  { hours: 2160, label: "90 days", over: 30 },
+  { hours: 8760, label: "1 year", over: 90 },
+];
+// Results a failure probability is still current for; in any other state the sensor holds an old frame's value.
+const JUDGED = ["clean", "failed", "unsure"];
 const FILTERS = [
   { key: "all", label: "All", results: [] },
   { key: "failed", label: "Failure seen", results: ["failed"] },
@@ -34,6 +41,10 @@ const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const pct = (p) => (p == null ? "–" : `${Math.round(p * 100)}%`);
 const label = (qid) => qid.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+const printLabel = (p) =>
+  `${new Date(p.start).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}${
+    p.alerts ? " · alert" : ""
+  }`;
 
 function bytes(n) {
   if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
@@ -49,6 +60,8 @@ class PrintFailureMonitorPanel extends HTMLElement {
     this._entryId = null;
     this._hours = 24;
     this._filter = "all";
+    this._printId = null;  // one print's checks only; null shows every check in the range
+    this._open = null;  // the frame shown in the dialog
     this._summary = null;
     this._frames = [];
     this._more = false;
@@ -65,6 +78,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     if (first) this._init();
+    else this._statusChanged();
     this._applyTheme();
     const menu = this.shadowRoot.querySelector("ha-menu-button");
     if (menu) menu.hass = hass;
@@ -98,6 +112,61 @@ class PrintFailureMonitorPanel extends HTMLElement {
     return this._hass.callWS({ ...msg, type: `${DOMAIN}/${msg.type}` });
   }
 
+  _entry() {
+    return (this._entries || []).find((e) => e.entry_id === this._entryId);
+  }
+
+  _ranges() {
+    const retention = this._entry()?.retention_days ?? 30;
+    return [...RANGES, ...LONG_RANGES.filter((r) => retention > r.over)];
+  }
+
+  // What the stats, charts and gallery cover: a printer and a time range, optionally one print.
+  _scope() {
+    return { entry_id: this._entryId, hours: this._hours, ...(this._printId ? { print_id: this._printId } : {}) };
+  }
+
+  _selectEntry(entryId) {
+    this._entryId = entryId;
+    this._printId = null;
+    this._summary = null;
+    this._printsKey = null;
+    this._statusKey = null;
+  }
+
+  // The print picker lists the prints in the range, which only the summary knows.
+  _syncPrints() {
+    const prints = this._summary?.prints || [];
+    if (this._printId && !prints.some((p) => p.id === this._printId)) {
+      this._printId = null;
+      this._printsKey = null;
+      this._renderControls();
+      this._refresh(true);
+      return;
+    }
+    const key = prints.map((p) => `${p.id}/${p.alerts}`).join(",");
+    if (key !== this._printsKey) {
+      this._printsKey = key;
+      this._renderControls();
+    }
+  }
+
+  // Called on every Home Assistant state change; acts only when this printer's entities changed.
+  _statusChanged() {
+    const ids = this._entry()?.entities;
+    if (!ids) return;
+    const states = this._hass.states;
+    const key = [ids.last_check, ids.failure, ids.failure_probability].map((id) => states[id]?.last_updated).join("|");
+    if (key === this._statusKey) return;
+    this._statusKey = key;
+    this._renderStatus();
+    if (this._lastCheckedAt() !== this._checkedAt) this._refresh(false);  // show the new check
+  }
+
+  _lastCheckedAt() {
+    return this._hass.states[this._entry()?.entities?.last_check]?.attributes.checked_at;
+  }
+
   async _init() {
     this._renderShell();
     try {
@@ -105,7 +174,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
     } catch (err) {
       this._error = err.message || String(err);
     }
-    this._entryId = this._entries?.[0]?.entry_id ?? null;
+    this._selectEntry(this._entries?.[0]?.entry_id ?? null);
     if (!(await this._openFromUrl())) {
       this._renderControls();
       await this._refresh(true);
@@ -128,13 +197,14 @@ class PrintFailureMonitorPanel extends HTMLElement {
       this._notice = "That printer is no longer monitored.";
       return false;
     }
-    this._entryId = entry;
+    this._selectEntry(entry);
     let frame = null;
     if (frameId) {
       try {
         frame = await this._ws({ type: "frame", entry_id: entry, frame_id: frameId });
         const ageHours = (Date.now() - new Date(frame.at).getTime()) / 3600000;
-        this._hours = (RANGES.find((r) => r.hours >= ageHours) ?? RANGES[RANGES.length - 1]).hours;
+        const ranges = this._ranges();
+        this._hours = (ranges.find((r) => r.hours >= ageHours) ?? ranges[ranges.length - 1]).hours;
         this._filter = "all";
       } catch {
         this._notice = "The frame from that alert is no longer in the history.";
@@ -149,25 +219,26 @@ class PrintFailureMonitorPanel extends HTMLElement {
   async _refresh(resetFrames) {
     if (!resetFrames && !(await this._refreshEntries())) return;
     if (!this._entryId) return this._renderBody();
+    this._checkedAt = this._lastCheckedAt();  // the check this load will include
     const load = ++this._load;
-    const entryId = this._entryId;
     if (!resetFrames && this._frames.length > 48) {
       // The user paged further; refresh only the stats so the gallery doesn't jump.
       try {
-        const summary = await this._ws({ type: "summary", entry_id: entryId, hours: this._hours });
+        const summary = await this._ws({ type: "summary", ...this._scope() });
         if (load !== this._load) return;
         this._summary = summary;
       } catch (err) {
         console.warn("Print Failure Monitor: refreshing stats failed", err);
         return;
       }
+      this._syncPrints();
       return this._renderStats();
     }
     let error = null;
     try {
       const [summary, page] = await Promise.all([
-        this._ws({ type: "summary", entry_id: entryId, hours: this._hours }),
-        this._ws({ type: "frames", entry_id: entryId, hours: this._hours, ...this._query() }),
+        this._ws({ type: "summary", ...this._scope() }),
+        this._ws({ type: "frames", ...this._scope(), ...this._query() }),
       ]);
       if (load !== this._load) return;
       this._summary = summary;
@@ -179,6 +250,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
     }
     const inPlace = !resetFrames && !error && !this._error && this.shadowRoot.getElementById("tiles");
     this._error = error;
+    if (!error) this._syncPrints();
     // The periodic refresh updates what's on screen in place, so an open table or the scroll position stays.
     if (inPlace) {
       this._renderStats();
@@ -201,7 +273,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
       JSON.stringify((this._entries || []).map((e) => [e.entry_id, e.title, e.retention_days]));
     this._entries = entries;
     if (!entries.some((e) => e.entry_id === this._entryId)) {
-      this._entryId = entries[0]?.entry_id ?? null;
+      this._selectEntry(entries[0]?.entry_id ?? null);
       this._renderControls();
       await this._refresh(true);
       return false;
@@ -213,13 +285,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
   async _loadMore() {
     const load = this._load;
     const last = this._frames[this._frames.length - 1];
-    const page = await this._ws({
-      type: "frames",
-      entry_id: this._entryId,
-      hours: this._hours,
-      ...this._query(),
-      before: last.id,
-    });
+    const page = await this._ws({ type: "frames", ...this._scope(), ...this._query(), before: last.id });
     if (load !== this._load) return;  // the selection changed meanwhile
     this._frames = this._frames.concat(this._keepUrls(page.frames, false));
     this._more = page.more;
@@ -282,15 +348,32 @@ class PrintFailureMonitorPanel extends HTMLElement {
     const menu = this.shadowRoot.querySelector("ha-menu-button");
     menu.hass = this._hass;
     menu.narrow = this._narrow;
-    this.shadowRoot.getElementById("dialog").addEventListener("click", (e) => {
+    const dialog = this.shadowRoot.getElementById("dialog");
+    dialog.addEventListener("click", (e) => {
       if (e.target.id === "dialog" || e.target.closest("[data-close]")) e.currentTarget.close();
+    });
+    dialog.addEventListener("close", () => (this._open = null));
+    // In a frame's details: arrows move through the gallery, F and N label what the frame really showed.
+    dialog.addEventListener("keydown", (e) => {
+      if (!this._open || e.metaKey || e.ctrlKey || e.altKey) return;
+      const key = e.key.toLowerCase();
+      const admin = this._hass.user?.is_admin;
+      if (key === "arrowleft") this._step(-1);
+      else if (key === "arrowright") this._step(1);
+      else if (admin && key === "f") this._setLabel(this._open, "failure");
+      else if (admin && key === "n") this._setLabel(this._open, "fine");
+      else return;
+      e.preventDefault();
     });
   }
 
   _renderControls() {
     const el = this.shadowRoot.getElementById("controls");
     const entries = this._entries || [];
-    const retention = entries.find((e) => e.entry_id === this._entryId)?.retention_days ?? 30;
+    const retention = this._entry()?.retention_days ?? 30;
+    const ranges = this._ranges();
+    if (!ranges.some((r) => r.hours === this._hours)) this._hours = RANGES[0].hours;
+    const prints = this._summary?.prints || [];
     el.innerHTML = `
       ${
         entries.length > 1
@@ -301,12 +384,20 @@ class PrintFailureMonitorPanel extends HTMLElement {
           : ""
       }
       <div class="segmented" role="group" aria-label="Time range">
-        ${RANGES.map(
+        ${ranges.map(
           (r) => `<button data-hours="${r.hours}" aria-pressed="${r.hours === this._hours}" ${
             r.hours > retention * 24 ? 'title="Longer than the history kept"' : ""
           }>${r.label}</button>`
         ).join("")}
       </div>
+      ${
+        prints.length > 1 || this._printId
+          ? `<label class="field">Print
+               <select id="print"><option value="">All prints</option>${prints
+                 .map((p) => `<option value="${esc(p.id)}" ${p.id === this._printId ? "selected" : ""}>${esc(printLabel(p))}</option>`)
+                 .join("")}</select></label>`
+          : ""
+      }
       <div class="segmented" role="group" aria-label="Show frames">
         ${FILTERS.map(
           (f) => `<button data-filter="${f.key}" aria-pressed="${f.key === this._filter}">${f.label}</button>`
@@ -323,13 +414,18 @@ class PrintFailureMonitorPanel extends HTMLElement {
     el.querySelector("#crop")?.addEventListener("click", () => this._openCrop());
     el.querySelector("#test")?.addEventListener("click", () => this._openTest());
     el.querySelector("#entry")?.addEventListener("change", (e) => {
-      this._entryId = e.target.value;
+      this._selectEntry(e.target.value);
       this._renderControls();
+      this._refresh(true);
+    });
+    el.querySelector("#print")?.addEventListener("change", (e) => {
+      this._printId = e.target.value || null;
       this._refresh(true);
     });
     el.querySelectorAll("[data-hours]").forEach((b) =>
       b.addEventListener("click", () => {
         this._hours = Number(b.dataset.hours);
+        this._printId = null;
         this._renderControls();
         this._refresh(true);
       })
@@ -357,6 +453,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
     this._notice = null;
     body.innerHTML = `
       ${notice ? `<p class="notice" role="status">${esc(notice)}</p>` : ""}
+      <div class="status" id="status"></div>
       <section class="tiles" id="tiles"></section>
       <section class="charts">
         <figure class="card">
@@ -376,8 +473,45 @@ class PrintFailureMonitorPanel extends HTMLElement {
         <div class="gallery" id="gallery"></div>
         <div class="more" id="more"></div>
       </section>`;
+    this._renderStatus();
     this._renderStats();
     this._renderGallery();
+  }
+
+  // What the printer's own entities say right now, with a button to check a frame.
+  _renderStatus() {
+    const host = this.shadowRoot.getElementById("status");
+    const ids = this._entry()?.entities;
+    const last = ids && this._hass.states[ids.last_check];
+    if (!host) return;
+    if (!last) {
+      host.innerHTML = "";
+      return;
+    }
+    const failing = this._hass.states[ids.failure]?.state === "on";
+    const probability = Number(this._hass.states[ids.failure_probability]?.state);
+    const checkedAt = last.attributes.checked_at;
+    const result = this._hass.formatEntityState ? this._hass.formatEntityState(last) : last.state;
+    host.innerHTML = `
+      ${failing ? `<span class="badge failed"><ha-icon icon="mdi:alert-octagon"></ha-icon>Failure detected</span>` : ""}
+      <span><span class="muted">Last check</span> ${esc(result)}</span>
+      ${
+        JUDGED.includes(last.state) && Number.isFinite(probability)
+          ? `<span><span class="muted">Failure probability</span> ${Math.round(probability)}%</span>`
+          : ""
+      }
+      ${checkedAt ? `<span class="muted">${esc(new Date(checkedAt).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }))}</span>` : ""}
+      ${ids.check_now ? `<button class="secondary" id="check"><ha-icon icon="mdi:camera-iris"></ha-icon>Check now</button>` : ""}`;
+    host.querySelector("#check")?.addEventListener("click", async (e) => {
+      const button = e.currentTarget;
+      button.disabled = true;  // re-enabled by the next render, when the check's result arrives
+      try {
+        await this._hass.callService("button", "press", { entity_id: ids.check_now });
+      } catch (err) {
+        this._notice = `Couldn't check: ${err.message || err}`;
+        this._renderBody();
+      }
+    });
   }
 
   _renderStats() {
@@ -462,11 +596,19 @@ class PrintFailureMonitorPanel extends HTMLElement {
       a[0] === "plate_visible" ? -1 : b[0] === "plate_visible" ? 1 : b[1] - a[1]
     );
     const dialog = this.shadowRoot.getElementById("dialog");
+    this._open = f;
+    // The gallery runs newest first, so the next frame is the older one.
+    const index = this._frames.findIndex((x) => x.id === f.id);
+    const last = index < 0 || (index >= this._frames.length - 1 && !this._more);
     dialog.innerHTML = `
-      <div class="dialog">
+      <div class="dialog" tabindex="-1">
         <header>
           <span class="badge ${r.group}"><ha-icon icon="${r.icon}"></ha-icon>${r.label}</span>
           <span>${esc(new Date(f.at).toLocaleString())}</span>
+          <span class="nav">
+            <button class="secondary" data-step="-1" aria-label="Newer frame" title="Newer frame (←)" ${index <= 0 ? "disabled" : ""}>‹</button>
+            <button class="secondary" data-step="1" aria-label="Older frame" title="Older frame (→)" ${last ? "disabled" : ""}>›</button>
+          </span>
           <button class="close" data-close aria-label="Close">✕</button>
         </header>
         ${f.url ? `<img src="${esc(f.url)}" data-id="${esc(f.id)}" alt="Checked frame">` : `<div class="noimage large">Frame not kept</div>`}
@@ -486,30 +628,63 @@ class PrintFailureMonitorPanel extends HTMLElement {
                   .map((l) => `<button class="secondary" data-label="${l}" aria-pressed="${f.label === l}">${l === "failure" ? "A failure" : "Nothing wrong"}</button>`)
                   .join("")}
                 ${f.label ? `<button class="link" data-label="">Clear</button>` : ""}
-              </div>`
+              </div>
+              <p class="muted hint">Keyboard: ← and → move between frames, F marks a failure, N nothing wrong.</p>`
             : ""
         }
       </div>`;
     dialog.querySelectorAll("[data-label]").forEach((b) =>
       b.addEventListener("click", () => this._setLabel(f, b.dataset.label || null))
     );
+    dialog.querySelectorAll("[data-step]").forEach((b) =>
+      b.addEventListener("click", () => this._step(Number(b.dataset.step)))
+    );
     this._resignOnError(dialog);
     if (!dialog.open) dialog.showModal();
+    // Re-rendering dropped the focused button; without focus inside the dialog the keys wouldn't reach it.
+    dialog.querySelector(".dialog").focus();
+  }
+
+  // Move the open frame through the gallery, loading the next page at its end.
+  async _step(by) {
+    const f = this._open;
+    let index = this._frames.findIndex((x) => x.id === f?.id);
+    if (index < 0) return;
+    index += by;
+    if (index >= this._frames.length && this._more) await this._loadMore();
+    if (this._open !== f || index < 0 || index >= this._frames.length) return;
+    this._openFrame(this._frames[index]);
+  }
+
+  // Open the check behind a chart point, which may not be on the gallery's loaded pages.
+  async _openById(id) {
+    let frame = this._frames.find((x) => x.id === id);
+    try {
+      frame ??= await this._ws({ type: "frame", entry_id: this._entryId, frame_id: id });
+    } catch {
+      this._notice = "That check is no longer in the history.";
+      return this._renderBody();
+    }
+    this._openFrame(frame);
   }
 
   async _setLabel(f, value) {
+    const dialog = this.shadowRoot.getElementById("dialog");
     try {
       await this._ws({ type: "label", entry_id: this._entryId, frame_id: f.id, label: value });
     } catch (err) {
-      console.warn("Print Failure Monitor: saving the label failed", err);
+      dialog.querySelector(".label-error")?.remove();
+      dialog
+        .querySelector(".labeling")
+        ?.insertAdjacentHTML("afterend", `<p class="error label-error">Couldn't save the label: ${esc(err.message || err)}</p>`);
       return;
     }
     f.label = value;
     for (const x of this._frames) if (x.id === f.id) x.label = value;
-    this._openFrame(f);
+    if (this._open === f) this._openFrame(f);
     this._renderGallery();
     try {
-      this._summary = await this._ws({ type: "summary", entry_id: this._entryId, hours: this._hours });
+      this._summary = await this._ws({ type: "summary", ...this._scope() });
       this._renderStats();
     } catch {
       // The stats catch up on the next refresh.
@@ -526,6 +701,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
     const picture = this._hass.states[entry.camera]?.attributes?.entity_picture;
     let crop = entry.crop ? [...entry.crop] : null;
     const dialog = this.shadowRoot.getElementById("dialog");
+    this._open = null;
     dialog.innerHTML = `
       <div class="dialog">
         <header><strong>Plate area</strong><button class="close" data-close aria-label="Close">✕</button></header>
@@ -608,6 +784,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
       this._notice = `Couldn't load the settings: ${err.message || err}`;
       return this._renderBody();
     }
+    this._open = null;
     dialog.innerHTML = `
       <div class="dialog">
         <header><strong>Test settings</strong><button class="close" data-close aria-label="Close">✕</button></header>
@@ -747,7 +924,7 @@ class PrintFailureMonitorPanel extends HTMLElement {
       })
       .join("");
     host.innerHTML = `
-      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Highest failure probability per check over time; dots mark frames where a failure was seen">
+      <svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Highest failure probability per check over time; dots mark frames where a failure was seen. Click a point to open its frame.">
         ${ticks}${xTicks}
         <line class="threshold" x1="${m.l}" x2="${W - m.r}" y1="${y(yes)}" y2="${y(yes)}"></line>
         <text class="threshold-label" x="${W - m.r}" y="${y(yes) - 5}" text-anchor="end">alert threshold ${pct(yes)}</text>
@@ -761,10 +938,15 @@ class PrintFailureMonitorPanel extends HTMLElement {
     const xs = series.map((p) => x(p.at));
     const cross = svg.getElementById("cross");
     const hdot = svg.getElementById("hdot");
-    svg.querySelector(".hit").addEventListener("mousemove", (e) => {
-      const px = e.offsetX;
+    const hit = svg.querySelector(".hit");
+    const nearest = (e) => {
       let i = 0;
-      for (let k = 1; k < xs.length; k++) if (Math.abs(xs[k] - px) < Math.abs(xs[i] - px)) i = k;
+      for (let k = 1; k < xs.length; k++) if (Math.abs(xs[k] - e.offsetX) < Math.abs(xs[i] - e.offsetX)) i = k;
+      return i;
+    };
+    // Pointer events, so a finger on a phone gets the same readout as a mouse.
+    const show = (e) => {
+      const i = nearest(e);
       const p = series[i];
       cross.setAttribute("x1", xs[i]);
       cross.setAttribute("x2", xs[i]);
@@ -773,12 +955,15 @@ class PrintFailureMonitorPanel extends HTMLElement {
       hdot.setAttribute("cy", y(p.p));
       hdot.setAttribute("visibility", "visible");
       this._tooltip(e, `<b>${pct(p.p)}</b> highest failure probability<br>${RESULTS[p.result]?.label ?? p.result}<br><span class="muted">${new Date(p.at).toLocaleString()}</span>`);
-    });
-    svg.querySelector(".hit").addEventListener("mouseleave", () => {
+    };
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("pointerdown", show);
+    hit.addEventListener("pointerleave", (e) => {
       cross.setAttribute("visibility", "hidden");
       hdot.setAttribute("visibility", "hidden");
-      this._tooltip(null);
+      this._hideTooltip(e);
     });
+    hit.addEventListener("click", (e) => this._openById(series[nearest(e)].id));
   }
 
   _drawBars() {
@@ -829,22 +1014,31 @@ class PrintFailureMonitorPanel extends HTMLElement {
       .join("");
     host.innerHTML = `<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-label="Checked frames per day by result">${yTicks}${xTicks}${bars}</svg>`;
     host.querySelectorAll(".seg").forEach((seg) => {
-      seg.addEventListener("mousemove", (e) => {
+      const show = (e) => {
         const d = days[Number(seg.dataset.day)];
         const g = GROUPS[Number(seg.dataset.group)];
         const parts = g.results.filter((k) => d[k]).map((k) => `${RESULTS[k].label}: ${d[k]}`);
         this._tooltip(e, `<b>${g.label}</b> · ${new Date(`${d.day}T12:00:00`).toLocaleDateString()}<br>${parts.join("<br>")}`);
         seg.classList.add("hover");
-      });
-      seg.addEventListener("mouseleave", () => {
+      };
+      seg.addEventListener("pointermove", show);
+      seg.addEventListener("pointerdown", show);
+      seg.addEventListener("pointerleave", (e) => {
         seg.classList.remove("hover");
-        this._tooltip(null);
+        this._hideTooltip(e);
       });
     });
   }
 
+  // A mouse leaving hides the readout at once; a lifted finger leaves it up long enough to read.
+  _hideTooltip(e) {
+    if (e.pointerType === "mouse") return this._tooltip(null);
+    this._tipTimer = setTimeout(() => this._tooltip(null), 2500);
+  }
+
   _tooltip(e, html) {
     const tip = this.shadowRoot.getElementById("tooltip");
+    clearTimeout(this._tipTimer);
     if (!e) {
       tip.hidden = true;
       return;
@@ -928,7 +1122,17 @@ const STYLE = `
   .threshold-label { fill: var(--pfm-muted); font-size: 11px; }
   .crosshair { stroke: var(--pfm-muted); stroke-width: 1; }
   .hover-dot { fill: var(--pfm-line); stroke: var(--pfm-surface); stroke-width: 2; }
-  .hit { fill: transparent; }
+  .hit { fill: transparent; cursor: pointer; touch-action: pan-y; }
+  .seg { touch-action: pan-y; }
+  .status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 12px; }
+  .status:empty { display: none; }
+  .status button.secondary { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; margin-left: auto; --mdc-icon-size: 18px; }
+  .nav { display: inline-flex; gap: 4px; margin-left: auto; }
+  .nav button.secondary { padding: 2px 12px; font-size: 18px; line-height: 1.2; }
+  .dialog .nav + .close { margin-left: 0; }
+  .dialog:focus { outline: none; }
+  .hint { font-size: 13px; margin: 8px 0 0; }
+  @media (pointer: coarse) { .hint { display: none; } }
   details { margin-top: 8px; font-size: 13px; }
   summary { cursor: pointer; color: var(--pfm-muted); }
   table { border-collapse: collapse; width: 100%; margin-top: 8px; font-variant-numeric: tabular-nums; }

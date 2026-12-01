@@ -50,7 +50,19 @@ async def test_entries(hass, running, hass_ws_client):
     await client.send_json_auto_id({"type": "print_failure_monitor/entries"})
     msg = await client.receive_json()
     assert msg["result"] == [
-        {"entry_id": running.entry_id, "title": "P1S", "retention_days": 7, "camera": "camera.p1s_camera", "crop": None}
+        {
+            "entry_id": running.entry_id,
+            "title": "P1S",
+            "retention_days": 7,
+            "camera": "camera.p1s_camera",
+            "crop": None,
+            "entities": {
+                "last_check": "sensor.p1s_last_check",
+                "failure_probability": "sensor.p1s_failure_probability",
+                "failure": "binary_sensor.p1s_print_failure",
+                "check_now": "button.p1s_check_now",
+            },
+        }
     ]
 
 
@@ -67,6 +79,41 @@ async def test_summary(hass, running, hass_ws_client):
     assert [p["p"] for p in result["series"]] == [0.1, 0.1, 0.1, 0.92, 0.92, 0.92]
     assert sum(d["failed"] + d["clean"] for d in result["daily"]) == 6
     assert result["yes_threshold"] == 0.7
+    # each point names its check, so the chart can open the frame behind a spike
+    assert [p["id"] for p in result["series"]] == [
+        r["id"] for r in running.runtime_data.history.records if "result" in r
+    ]
+    [this_print] = result["prints"]
+    assert (this_print["checks"], this_print["failed"], this_print["alerts"]) == (6, 3, 1)
+
+
+async def test_one_print_at_a_time(hass, running, hass_ws_client):
+    """Stats, charts and frames can be narrowed to one print; the list of prints stays whole."""
+    history = running.runtime_data.history
+    earlier = (dt_util.utcnow() - timedelta(hours=3)).isoformat()
+    for _ in range(2):
+        await history.async_add_check(
+            at=dt_util.utcnow() - timedelta(hours=3),
+            result="clean",
+            answers=CLEAN,
+            cost=None,
+            model="m",
+            print_id=earlier,
+            counted=True,
+            frame=None,
+            save="all",
+        )
+    client = await hass_ws_client(hass)
+    query = {"entry_id": running.entry_id, "hours": 24, "print_id": earlier}
+    await client.send_json_auto_id({"type": "print_failure_monitor/summary", **query})
+    result = (await client.receive_json())["result"]
+    assert result["stats"]["checks"] == 2 and result["stats"]["alerts"] == 0
+    assert len(result["series"]) == 2
+    assert [p["checks"] for p in result["prints"]] == [6, 2]  # newest first
+
+    await client.send_json_auto_id({"type": "print_failure_monitor/frames", **query})
+    frames = (await client.receive_json())["result"]["frames"]
+    assert [f["print_id"] for f in frames] == [earlier, earlier]
 
 
 async def test_frames_filter_page_and_image(hass, running, hass_ws_client, hass_client_no_auth, jpeg):
@@ -123,6 +170,7 @@ def test_series_downsampling_keeps_spikes():
     now = dt_util.utcnow()
     records = [
         {
+            "id": str(i),
             "kind": "check",
             "at": (now - timedelta(seconds=30 * (2000 - i))).isoformat(),
             "result": "clean",
