@@ -32,6 +32,9 @@ PULL = 0.01
 MIN_FRAMES = 100
 MAX_FRAMES = 3000
 MAX_FAILURES = 1000
+# A printer's failures weigh up to this many times their share of its frames in a refit, and never more than its
+# clean frames. Averaged per frame, a few dozen failures among thousands of clean frames barely counted.
+FAILURE_WEIGHT = 5
 FIRES_AT = 0.4
 # Never trained on, only used to judge a refit: every 4th anchor failure, and every 5th clean frame from a
 # scheduled check (an unbiased sample of this printer, unlike checks the model itself asked for)
@@ -81,22 +84,22 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 0.5 * (1 + np.tanh(z / 2))  # the logistic function, without overflow for large |z|
 
 
-def fit_output(parts: list[tuple[np.ndarray, np.ndarray]], w0: np.ndarray, b0: float, pull: float = PULL):
-    """Logistic refit of one output from (features, teacher probability) sets, by Newton steps.
+def fit_output(parts: list[tuple[np.ndarray, np.ndarray, float]], w0: np.ndarray, b0: float, pull: float = PULL):
+    """Logistic refit of one output from (features, teacher probability, weight) sets, by Newton steps.
 
-    Each set's loss is averaged on its own, so the anchor set counts as much as all local frames however many
-    there are, and pull * |w - w0|^2 keeps the result near the shipped output.
+    Each set's loss is averaged on its own and scaled by its weight, so the anchor set counts as much as this
+    printer's clean frames however many there are, and pull * |w - w0|^2 keeps the result near the shipped output.
     """
-    parts = [(np.hstack([x, np.ones((len(x), 1), np.float32)]), t) for x, t in parts if len(x)]
+    parts = [(np.hstack([x, np.ones((len(x), 1), np.float32)]), t, wt) for x, t, wt in parts if len(x)]
     v0 = np.append(w0, b0).astype(np.float64)
     v = v0.copy()
     for _ in range(20):
         grad = 2 * pull * (v - v0)
         hess = 2 * pull * np.eye(len(v))
-        for x, t in parts:
+        for x, t, wt in parts:
             p = _sigmoid(x @ v)
-            grad += x.T @ (p - t) / len(x)
-            hess += (x.T * (p * (1 - p) / len(x))) @ x
+            grad += wt * x.T @ (p - t) / len(x)
+            hess += wt * (x.T * (p * (1 - p) / len(x))) @ x
         step = np.linalg.solve(hess, grad)
         v -= step
         if np.abs(step).max() < 1e-6:
@@ -248,10 +251,17 @@ class Learner:
         model, train, anchors = self.model, ~self.held, ~self.model.anchor_held
         refit = (model.shipped[0].copy(), model.shipped[1].copy())
         for k in [model.questions.index(q) for q in LEARNED]:
-            parts = []
-            for x, t in ((self.x[train], self.t[train, k]), (model.anchor_x[anchors], model.anchor_t[anchors, k])):
-                known = ~np.isnan(t)
-                parts.append((x[known], t[known]))
+            x, t = self.x[train], self.t[train, k]
+            known = ~np.isnan(t)
+            x, t = x[known], t[known]
+            failing = t > 0.5
+            anchor_t = model.anchor_t[anchors, k]
+            anchor_known = ~np.isnan(anchor_t)
+            parts = [
+                (model.anchor_x[anchors][anchor_known], anchor_t[anchor_known], 1.0),
+                (x[~failing], t[~failing], 1.0),
+                (x[failing], t[failing], min(1.0, FAILURE_WEIGHT * failing.sum() / max(1, (~failing).sum()))),
+            ]
             refit[0][k], refit[1][k] = fit_output(parts, model.shipped[0][k], model.shipped[1][k])
         for step in STEPS:
             out = tuple(s + step * (r - s) for s, r in zip(model.shipped, refit, strict=True))

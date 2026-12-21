@@ -50,7 +50,9 @@ with the decision model's answers as targets. Each refit starts from the shipped
 the last refit. What keeps it safe:
 
 - An anchor set of 800 training frames, half of them failures, is mixed into every refit with as much
-  weight as all local frames together.
+  weight as all the printer's clean frames together.
+- The printer's own failures are weighted up to 5 times their share of its frames, and never more than
+  its clean frames, so a few dozen failures among thousands of clean frames still count.
 - The refit is pulled toward the shipped outputs.
 - Some frames are never trained on and only judge a refit: every 4th anchor failure (100 frames), and
   every 5th clean frame from a scheduled check on that printer. Checks the on-device model asked for,
@@ -63,22 +65,25 @@ the last refit. What keeps it safe:
 
 Without the anchor set, learning from 87 clean prints on one Bambu printer dropped the share of other
 cameras' failures it fired on from 93% to 32%. With it, that stayed at 93%, and false triggers on that
-printer went from 5.9% to 3.0%, with all 72 refits kept (3 of them at a partial step). On FT3D the full
-refits fired on 3 of 14 held-out clean frames that the shipped outputs didn't; a quarter step passed
-and caught 52 of 67 failures instead of 50. The replay is in prints' recorded order, scoring each print
-before learning from it.
+printer went from 5.9% to 3.1%, with all 72 refits kept. On FT3D the full refits fired on 3 of 14
+held-out clean frames that the shipped outputs didn't; a quarter step passed and caught 52 of 67
+failures instead of 50. The replay is in prints' recorded order, scoring each print before learning
+from it.
+
+On a Bambu P1S's first week (40 prints, 4,058 checked frames), the same replay fired on 2.7% of clean
+frames from scheduled checks in the second half of the prints, against 5.2% for the shipped outputs
+and 3.7% before failures were weighted up. Weighting them 10 times their share did better on the P1S
+but worse on the Bambu printer above. Training on hardened answers (yes or no, unsure left out) caught
+10 of 15 failure frames, against 13 to 14 for the others.
 
 ## Possible improvements
 
 From a review of continual-learning research and similar products, to try once there are diagnostics
 from real printers, each checked with the same held-out-printer replay:
 
-- Calibrate or harden the decision model's answers before training on them. Its "no" answers sit
-  around 0.1 to 0.2, and the refit learns to score clean frames near that level instead of near 0.
-- Leave the bias out of the pull toward the shipped outputs, so a printer's lower failure rate can
-  move it freely.
-- Average the local loss per class (failure and clean) with a cap on the failure weight, instead of
-  per frame, where a few failures among thousands of clean frames barely count.
+- Stop asking again within a print once the decision model called a triggered frame clean, unless the
+  score rises further. On the P1S, 7 of 40 prints caused most early checks, and most were answered clean.
+  Each check now records what started it and the on-device scores, to judge this on real prints.
 - Build the anchor set stratified by failure type and source printer.
 - Keep scoring the shipped outputs alongside the learned ones, and start over when a camera's view
   changes without its settings changing (moved or obscured camera).

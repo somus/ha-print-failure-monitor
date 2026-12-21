@@ -108,7 +108,12 @@ class FrameHistory:
         frame: bytes | None,
         save: str,
         error: str | None = None,
+        trigger: str | None = None,
+        local: dict[str, float] | None = None,
     ) -> dict:
+        """Keep one check. trigger says what started it (scheduled, early or manual), and local holds the on-device
+        model's latest scores, so its triggers can be judged against the decision model's answers later.
+        """
         keep = frame is not None and (save == SAVE_ALL or (save == SAVE_NOT_CLEAN and result != "clean"))
         record = {
             "id": self._next_id(at),
@@ -124,6 +129,10 @@ class FrameHistory:
         }
         if error:
             record["error"] = error[:300]
+        if trigger:
+            record["trigger"] = trigger
+        if local:
+            record["local"] = {k: round(v, 4) for k, v in local.items()}
         await self._append(record, frame if keep else None)
         return record
 

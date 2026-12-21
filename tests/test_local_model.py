@@ -114,6 +114,27 @@ def test_anchor_set_outweighs_failures_called_clean(model, learner):
     assert _fires_on_failures(model, learner.out) >= _fires_on_failures(model, model.shipped)
 
 
+def test_few_failures_still_count(model, learner, monkeypatch):
+    """A printer's rare failures weigh more than their share of its frames, so they move the refit."""
+    x, _ = _anchor(model, failing=False)
+    rng = np.random.default_rng(1)
+    failures = x[rng.choice(len(x), 10, replace=False)]
+    for frame in x[rng.integers(0, len(x), 500)]:
+        learner.add(frame, CLEAN, scheduled=True)
+    for frame in failures:
+        learner.add(frame, {**CLEAN, "spaghetti": 0.9}, scheduled=False)
+    monkeypatch.setattr(Learner, "_better_than_shipped", lambda self, out: True)
+    k = model.questions.index("spaghetti")
+
+    def spaghetti_after_fit(weight):
+        monkeypatch.setattr(local_model, "FAILURE_WEIGHT", weight)
+        learner.added = 1
+        assert learner.fit()
+        return model.probs(failures, learner.out)[:, k].mean()
+
+    assert spaghetti_after_fit(local_model.FAILURE_WEIGHT) > spaghetti_after_fit(1) + 0.05  # 1: per frame
+
+
 def test_learned_frames_reload_only_for_the_same_source_and_model(model, learner, tmp_path):
     _add_clean(model, learner, local_model.MIN_FRAMES)
     assert learner.fit()
