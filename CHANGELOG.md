@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.4.0...v1.5.0) (2026-12-21)
+
+
+### Features
+
+* weight rare failures up in on-device learning and record what started each check ([#19](https://github.com/somus/ha-print-failure-monitor/issues/19)) ([20a8034](https://github.com/somus/ha-print-failure-monitor/commit/20a80349a0c8d00ac4d0930bab354d4e231ce32e))
+
 ## [1.4.0](https://github.com/somus/ha-print-failure-monitor/compare/v1.3.0...v1.4.0) (2026-12-01)
 
 
