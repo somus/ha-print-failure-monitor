@@ -65,6 +65,10 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - run: uv venv -p 3.14 .venv
       - run: uv pip install -p .venv/bin/python -r requirements_test.txt
+      # Hold dependencies to the versions this Home Assistant release pins; newer ones can break its test fixtures
+      - run: >-
+          uv pip install -p .venv/bin/python -r requirements_test.txt
+          -c .venv/lib/python3.14/site-packages/homeassistant/package_constraints.txt
       - run: .venv/bin/python -m pytest
 
   hassfest:
