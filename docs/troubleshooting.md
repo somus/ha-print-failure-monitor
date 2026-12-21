@@ -55,6 +55,10 @@ learned on this printer:
 `fitted_on` stays 0 until there are 100 frames, and also when every refit failed the
 [safety checks](tuning.md#it-learns-your-printer).
 
+Each recent check shows what started it in `trigger`: `scheduled`, `early` (the on-device model asked
+for it) or `manual` (Check now). With Early checks on, `local` holds the on-device model's scores for
+a frame taken up to 30 seconds before the check.
+
 ## Debug logging
 
 ```yaml

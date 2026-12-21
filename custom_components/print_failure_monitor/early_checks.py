@@ -33,6 +33,8 @@ _LOGGER = logging.getLogger(__name__)
 # A frame is scored this often during a print. A score at or above FIRES_AT on a learned question starts a check
 # early; on printers the model never trained on, that fired on about 7% of clean frames and 73% of failure frames.
 SCORE_INTERVAL = timedelta(seconds=10)
+# A check records the on-device scores of a frame scored at most this long before it, for judging triggers later
+RECENT_SCORES = 30
 
 # One on-device model for every printer: it never changes after loading, and each printer keeps its own output layer.
 LOCAL_MODEL: HassKey[asyncio.Future[LocalModel]] = HassKey(f"{DOMAIN}_local_model")
@@ -78,6 +80,7 @@ class EarlyChecks:
         self._lock = asyncio.Lock()
         self._score_ms: deque[int] = deque(maxlen=50)  # recent scoring times, for diagnostics
         self._refit_ms: int | None = None
+        self._recent: tuple[float, dict[str, float]] | None = None  # monotonic time and scores of the last frame
 
     @classmethod
     async def async_start(cls, coordinator: PrintFailureCoordinator, source: str) -> EarlyChecks:
@@ -95,6 +98,12 @@ class EarlyChecks:
             "refit_ms": self._refit_ms,
         }
 
+    def recent_scores(self) -> dict[str, float] | None:
+        """The last scored frame's scores, if it was scored recently enough to stand for the frame being checked."""
+        if self._recent and time.monotonic() - self._recent[0] <= RECENT_SCORES:
+            return self._recent[1]
+        return None
+
     async def _tick(self, _now: datetime) -> None:
         """Score the current frame and start a check early if it looks like a failure."""
         coordinator = self.coordinator
@@ -108,6 +117,7 @@ class EarlyChecks:
                 _timed, self.model.score, image.content, coordinator.option(CONF_CROP), self.learner.out
             )
             self._score_ms.append(ms)
+            self._recent = (time.monotonic(), scores)
         except Exception as err:  # noqa: BLE001  the scheduled checks carry on regardless
             _LOGGER.debug("On-device scoring failed: %s", err)
             return

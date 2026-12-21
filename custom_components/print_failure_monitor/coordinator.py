@@ -109,6 +109,10 @@ RESULTS = [
     RESULT_LIMITED,
 ]
 
+# What started a check, kept with it in the history
+TRIGGER_SCHEDULED = "scheduled"
+TRIGGER_EARLY = "early"  # the on-device model asked for it
+TRIGGER_MANUAL = "manual"  # Check now
 
 # What the print status entity says about the print.
 PRINTING = "printing"
@@ -361,7 +365,7 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         self._printing_since = self._printing_since or dt_util.utcnow()
         if self._over_limit():
             return self._snapshot(RESULT_LIMITED)
-        return await self._check(count=True, scheduled=not self._early_check)
+        return await self._check(count=True, trigger=TRIGGER_EARLY if self._early_check else TRIGGER_SCHEDULED)
 
     async def async_start_early_checks(self) -> None:
         """Load the on-device model and score frames between checks, if the option is on."""
@@ -480,7 +484,7 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
             and not self._snoozed()
             and self._stage_ready()
         )
-        snapshot = await self._check(count=count, scheduled=False)
+        snapshot = await self._check(count=count, trigger=TRIGGER_MANUAL)
         self._showing_manual_check = self._print_id is None
         self.async_set_updated_data(snapshot)
         return snapshot
@@ -560,15 +564,15 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
     def _result(self, answers: dict[str, float]) -> tuple[str, bool | None]:
         return judge(answers, self.option(CONF_YES), self.option(CONF_NO))
 
-    async def _check(self, count: bool, scheduled: bool) -> Snapshot:
-        """One check; scheduled is False for checks asked for early or by hand, which aren't a fair sample."""
+    async def _check(self, count: bool, trigger: str) -> Snapshot:
+        """One check; only scheduled ones are a fair sample, not those asked for early or by hand."""
         # Taken before waiting: a snooze or dismissal while this check waits must stop it counting.
         generation = self._generation
         # One check at a time, so overlapping checks can't alert with each other's frames.
         async with self._check_lock:
-            return await self._check_locked(count and generation == self._generation, generation, scheduled)
+            return await self._check_locked(count and generation == self._generation, generation, trigger)
 
-    async def _check_locked(self, count: bool, generation: int, scheduled: bool) -> Snapshot:
+    async def _check_locked(self, count: bool, generation: int, trigger: str) -> Snapshot:
         layer = self._layer()
         try:
             answers, usage, frame, frame_type = await self._ask(
@@ -583,7 +587,14 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
             count = count and generation == self._generation
             now, error = dt_util.utcnow(), f"{type(err).__name__}: {err}"
             await self._record(
-                at=now, result=RESULT_ERROR, answers={}, cost=None, counted=count, frame=None, error=error
+                at=now,
+                result=RESULT_ERROR,
+                answers={},
+                cost=None,
+                counted=count,
+                frame=None,
+                error=error,
+                trigger=trigger,
             )
             if count:
                 self._errors_in_a_row += 1
@@ -610,7 +621,9 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
             self._keep_for_compare(layer, frame, frame_type)
         if self.early and self._print_id and answers[VISIBLE] >= 0.5:
             self.config_entry.async_create_background_task(
-                self.hass, self.early.async_learn(frame, answers, scheduled), f"{DOMAIN} on-device learning"
+                self.hass,
+                self.early.async_learn(frame, answers, trigger == TRIGGER_SCHEDULED),
+                f"{DOMAIN} on-device learning",
             )
 
         if count and result_verdict is not None:
@@ -621,7 +634,9 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
         )
         if alert:
             self._alerted = True
-        record = await self._record(at=now, result=result, answers=answers, cost=cost, counted=count, frame=frame)
+        record = await self._record(
+            at=now, result=result, answers=answers, cost=cost, counted=count, frame=frame, trigger=trigger
+        )
         if alert:
             await self._respond_to_failure(answers, record)
 
@@ -666,7 +681,11 @@ class PrintFailureCoordinator(DataUpdateCoordinator[Snapshot]):
     async def _record(self, **check) -> dict | None:
         try:
             return await self.history.async_add_check(
-                **check, model=self.model, print_id=self._print_id, save=self.option(CONF_SAVE_FRAMES)
+                **check,
+                model=self.model,
+                print_id=self._print_id,
+                save=self.option(CONF_SAVE_FRAMES),
+                local=self.early.recent_scores() if self.early else None,
             )
         except OSError as err:  # a full or read-only disk must not stop monitoring
             _LOGGER.error("Saving frame history failed: %s", err)

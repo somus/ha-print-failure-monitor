@@ -247,10 +247,11 @@ async def test_switches_write_options(hass, make_entry, ask):
 
 async def test_check_now_between_prints(hass, make_entry, ask):
     ask.return_value = (FAILED, {})
-    _, _coordinator = await _setup(hass, make_entry, status="idle")
+    _, coordinator = await _setup(hass, make_entry, status="idle")
     await hass.services.async_call("button", "press", {"entity_id": "button.p1s_check_now"}, blocking=True)
     await hass.async_block_till_done()
     assert ask.call_count == 1
+    assert coordinator.history.records[-1]["trigger"] == "manual"
     assert hass.states.get("sensor.p1s_last_check").state == "failed"
     assert hass.states.get("binary_sensor.p1s_print_failure").state == "off"  # not counted outside a print
 
@@ -1091,6 +1092,11 @@ async def test_local_trigger_checks_early(hass, make_entry, ask, freezer, spaghe
     assert coordinator.learner_stats()["frames"] == checks
     assert coordinator.learner_stats()["scheduled"] == 1
     assert coordinator.learner_stats()["score_ms"] is not None
+    # each check records what started it and the on-device scores at the time, to judge the trigger later
+    records = [(r["trigger"], r.get("local")) for r in coordinator.history.records if r["kind"] == "check"]
+    assert records[0] == ("scheduled", None)  # the setup check ran before any frame was scored
+    if checks == 2:
+        assert records[1] == ("early", scores)
 
 
 async def test_local_trigger_off_by_default(hass, make_entry, ask, freezer):
